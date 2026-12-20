@@ -89,17 +89,25 @@ impl IncrementalEdit {
                 break;
             }
         }
-        let previous_layout = RecordLayout::new(previous, &old.notes)?;
-        let layout = RecordLayout::new(phrase, notes)?;
+        let (Ok(previous_layout), Ok(layout)) =
+            (RecordLayout::new(previous, &old.notes), RecordLayout::new(phrase, notes))
+        else {
+            return Ok(None);
+        };
         let previous_records = previous_layout.records(input_first..input_last + 1);
         let work_records = layout.records(input_first..input_last + 1);
         let write_frames = layout.frames(&layout.records(first..last + 1));
         // Different syllable counts may change row counts, never absolute time.
+        let old_work = previous_layout.frames(&previous_records);
+        let new_work = layout.frames(&work_records);
+        // 允许时值改动造成的整体位移：改动区之前的帧边界必须不变，改动区之后的
+        // 帧数必须一致，只有工作区自身可以变长或变短。
         if previous.start_seconds != phrase.start_seconds
             || previous.visible_begin_seconds != phrase.visible_begin_seconds
             || previous.visible_end_seconds != phrase.visible_end_seconds
-            || previous_layout.frames(&previous_records) != layout.frames(&work_records)
-            || previous_layout.total_frames() != layout.total_frames()
+            || old_work.start != new_work.start
+            || (previous_layout.total_frames() - old_work.end)
+                != (layout.total_frames() - new_work.end)
         {
             return Ok(None);
         }

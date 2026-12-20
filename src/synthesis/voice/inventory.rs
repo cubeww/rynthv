@@ -1,4 +1,4 @@
-mod inspect;
+pub(super) mod inspect;
 mod nofs;
 
 use std::{
@@ -50,7 +50,7 @@ enum LoadedModel {
     },
 }
 
-enum LoadedTree {
+pub(super) enum LoadedTree {
     Indexed(ModuleTree),
     Embedded { resource_index: usize },
 }
@@ -93,6 +93,39 @@ pub struct TensorSummary {
 }
 
 impl VoiceInventory {
+    /// 标准版（R2 单元拼接）声库只有存储单元，没有神经网络节点。
+    /// 合成线程需要一个清单对象来给界面报告「已加载」，这里按配置块补齐。
+    pub fn standard(
+        directory: &Path,
+        name: &str,
+        version: &str,
+        vendor: &str,
+        language: &str,
+    ) -> Self {
+        Self {
+            database_id: format!("std:{}", directory.display()),
+            directory: directory.to_owned(),
+            display_name: name.to_owned(),
+            content_hash: String::new(),
+            resource_count: 0,
+            graph_count: 0,
+            tensor_count: 0,
+            files: Vec::new(),
+            configuration: Some(VoiceConfiguration::materialized(
+                super::VoiceFamily::R2Std,
+                name.to_owned(),
+                version.to_owned(),
+                vendor.to_owned(),
+                language.to_owned(),
+                vec![language.to_owned()],
+                None,
+                Vec::new(),
+            )),
+            _models: Vec::new(),
+            preparation: OnceLock::new(),
+        }
+    }
+
     pub fn prepare(&self) -> Result<Arc<PreparedVoice>> {
         self.preparation
             .get_or_init(|| {
@@ -137,14 +170,45 @@ impl VoiceInventory {
                     .configuration
                     .as_ref()
                     .ok_or_else(|| VoiceError::new("Voice configuration is missing"))?;
+                // SV2 声库常常不带 duration 模型：先看本地，再补共享目录里的。
+                let mut files = files;
+                let attached = super::shared_duration::attach(&mut files, configuration.family);
+                if let Some(name) = attached {
+                    crate::android_entry::log(format!("时长模型：为 {} 选用了 {name}", self.display_name));
+                }
                 Ok(Arc::new(PreparedVoice::new(
                     files,
                     configuration.family,
                     configuration.f0_enhancement,
+                    configuration.compatible,
                     configuration.styles.clone(),
                 )))
             })
             .clone()
+    }
+
+    /// Flat 声库的清单：配置直接来自描述文件，准备工作立刻完成。
+    fn flat(manifest: &Path) -> Result<Self> {
+        let (voice, configuration) = super::flat::load(manifest)?;
+        let directory = manifest
+            .parent()
+            .map(Path::to_owned)
+            .unwrap_or_else(|| manifest.to_owned());
+        let preparation = OnceLock::new();
+        let _ = preparation.set(Ok(voice));
+        Ok(Self {
+            database_id: format!("flat:{}", directory.display()),
+            display_name: configuration.name.clone(),
+            content_hash: voice_hash(&directory, &configuration.name),
+            directory,
+            resource_count: 4,
+            graph_count: 4,
+            tensor_count: 0,
+            files: Vec::new(),
+            configuration: Some(configuration),
+            _models: Vec::new(),
+            preparation,
+        })
     }
 
     pub fn preparation(&self) -> Option<&Arc<PreparedVoice>> {
@@ -158,10 +222,19 @@ impl VoiceInventory {
     /// Load exactly the selected revision directory. Catalog selection, not
     /// the model loader, resolves a database root and its installed revisions.
     pub fn load(directory: &Path) -> Result<Self> {
+        // Flat 声库：目录里是 info.nofs（JSON）+ models/*.dnni。
+        let manifest = if directory.is_dir() {
+            directory.join(super::flat::MANIFEST_NAME)
+        } else {
+            directory.to_owned()
+        };
+        if super::flat::is_manifest(&manifest) {
+            return Self::flat(&manifest);
+        }
         if super::nofs::is_file(directory) {
             return nofs::load(directory);
         }
-        let nofs_files = super::nofs::paths(directory)?;
+        let nofs_files = super::nofs::voice_files(directory)?;
         if !nofs_files.is_empty() {
             if nofs_files.len() != 1 {
                 return Err(VoiceError::new(
@@ -203,12 +276,19 @@ impl VoiceInventory {
             )));
         }
         let mut inventory = Self {
+            // 与声库列表（catalog）同一套 id：目录被改成易读名字时也能和选中项对上。
             database_id: directory
                 .parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_owned(),
+                .and_then(super::catalog::database_id)
+                .map(|id| id.to_string())
+                .or_else(|| {
+                    directory
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default(),
             directory: directory.to_owned(),
             files: Vec::new(),
             configuration: None,
@@ -256,4 +336,11 @@ impl VoiceInventory {
         );
         Ok(inventory)
     }
+}
+
+fn voice_hash(directory: &Path, name: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(directory.display().to_string().as_bytes());
+    digest.update(name.as_bytes());
+    super::hex(&digest.finalize())
 }

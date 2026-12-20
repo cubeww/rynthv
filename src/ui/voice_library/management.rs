@@ -8,6 +8,7 @@ mod toolbar;
 use super::{context, error_label, paths, text, weak};
 use crate::{
     app::App,
+    synthesis::voice::VoiceCatalogEntry,
     ui::{child, theme::*},
 };
 use eframe::egui::*;
@@ -36,6 +37,16 @@ impl Sort {
         }
     }
 }
+/// 待确认删除的声库。
+#[derive(Clone)]
+pub(super) struct DeleteTarget {
+    pub database_id: String,
+    pub name: String,
+    /// 要整个删掉的目录（SV1 是 voice.nofs 所在的声库文件夹）。
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
 #[derive(Clone, Default)]
 struct State {
     query: String,
@@ -46,6 +57,7 @@ struct State {
     expanded: Option<String>,
     root: Option<PathBuf>,
     sv1_root: Option<PathBuf>,
+    pending_delete: Option<DeleteTarget>,
 }
 
 pub fn dialogs(app: &mut App, ctx: &Context) {
@@ -69,6 +81,94 @@ pub fn dialogs(app: &mut App, ctx: &Context) {
         ctx.data_mut(|data| data.remove::<State>(id));
     }
     context::dialog(app, ctx);
+}
+
+/// 只有落在已配置声库目录里的声库才允许删，避免误删到用户别处的文件。
+pub(super) fn deletable(app: &App, entry: &VoiceCatalogEntry) -> Option<DeleteTarget> {
+    let settings = &app.synthesis.library.settings;
+    let path = &entry.directory;
+    let (folder, is_dir) = if path.is_dir() {
+        (path.clone(), true)
+    } else {
+        (path.parent()?.to_path_buf(), false)
+    };
+    let inside = |root: &Option<PathBuf>| {
+        root.as_ref()
+            .is_some_and(|root| folder.starts_with(root) && folder != *root)
+    };
+    if !inside(&settings.databases) && !inside(&settings.sv1_databases) {
+        return None;
+    }
+    Some(DeleteTarget {
+        database_id: entry.database_id.clone(),
+        name: entry.display_name.clone(),
+        path: folder,
+        is_dir,
+    })
+}
+
+/// 删除确认直接铺在声库列表的位置上（手机上没有多余的层可以叠）。
+fn confirm_panel(app: &mut App, ui: &mut Ui, state: &mut State) {
+    let Some(target) = state.pending_delete.clone() else {
+        return;
+    };
+    ui.add_space(6.0);
+    ui.label(RichText::new("删除声库").size(20.0).color(INK).strong());
+    ui.add_space(10.0);
+    ui.label(format!("将删除「{}」以及它所在文件夹里的全部文件：", target.name));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(target.path.display().to_string())
+            .size(11.0)
+            .color(MUTED),
+    );
+    ui.add_space(10.0);
+    ui.label(RichText::new("删掉以后需要重新安装这个声库才能恢复。").color(MUTED));
+    ui.add_space(16.0);
+    ui.horizontal(|ui| {
+        let remove = ui.add(
+            Button::new(RichText::new("确认删除").color(Color32::WHITE).strong())
+                .fill(Color32::from_rgb(196, 62, 62))
+                .min_size(vec2(96.0, 30.0)),
+        );
+        if remove.clicked() {
+            delete(app, state, &target);
+        }
+        if ui
+            .add(Button::new("取消").min_size(vec2(72.0, 30.0)))
+            .clicked()
+        {
+            state.pending_delete = None;
+        }
+    });
+}
+
+fn delete(app: &mut App, state: &mut State, target: &DeleteTarget) {
+    state.pending_delete = None;
+    if app
+        .voice_selection()
+        .is_some_and(|selection| selection.database_id == target.database_id)
+    {
+        app.unload_voice();
+    }
+    let result = if target.is_dir {
+        std::fs::remove_dir_all(&target.path)
+    } else {
+        std::fs::remove_file(&target.path)
+    };
+    match result {
+        Ok(()) => {
+            state.versions.remove(&target.database_id);
+            if state.expanded.as_ref() == Some(&target.database_id) {
+                state.expanded = None;
+            }
+            app.status = format!("已删除声库「{}」", target.name);
+            app.synthesis.rescan_voices();
+        }
+        Err(error) => {
+            app.status = format!("删除声库失败：{error}");
+        }
+    }
 }
 
 fn show(app: &mut App, ctx: &Context, state: &mut State) {
@@ -104,6 +204,10 @@ fn show(app: &mut App, ctx: &Context, state: &mut State) {
                 .auto_shrink([false, false])
                 .show(&mut content, |ui| {
                     ui.set_width(ui.available_width());
+                    if state.pending_delete.is_some() {
+                        confirm_panel(app, ui, state);
+                        return;
+                    }
                     toolbar::show(app, ui, state);
                     ui.add_space(28.0);
                     let entries = catalog::entries(app, state);
@@ -154,6 +258,7 @@ fn show(app: &mut App, ctx: &Context, state: &mut State) {
         });
     if close || modal.should_close() {
         app.voice_manager = false;
+        state.pending_delete = None;
     }
 }
 

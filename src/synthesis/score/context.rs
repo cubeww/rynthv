@@ -15,7 +15,7 @@ pub(super) struct ContextNotes {
 
 pub(super) fn padded(score: &ExplicitScore, family: VoiceFamily) -> ContextNotes {
     match family {
-        VoiceFamily::Sv1 => padded_sv1(score),
+        VoiceFamily::Sv1 | VoiceFamily::R1Std | VoiceFamily::R2Std => padded_sv1(score),
         VoiceFamily::Sv2Compatible | VoiceFamily::Sv2 => padded_sv2(score),
     }
 }

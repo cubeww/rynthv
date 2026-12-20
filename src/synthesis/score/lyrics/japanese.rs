@@ -1,4 +1,4 @@
-use super::dictionary::{PhoneTable, Phones, WordReadings, read, unknown};
+use super::dictionary::{PhoneTable, Phones, WordReadings, unknown};
 use crate::synthesis::voice::{Result, VoiceError};
 use std::{collections::HashMap, path::Path};
 
@@ -17,7 +17,8 @@ impl Japanese {
             "japanese-kata2romaji-dict.txt",
             "japanese-sute2romaji-dict.txt",
         ] {
-            for line in read(&directory.join(name))?.lines() {
+            let source = super::resources::require(directory, &[name])?;
+            for line in source.lines() {
                 let mut fields = line.split_whitespace();
                 if let (Some(key), Some(value)) = (fields.next(), fields.next()) {
                     let mut chars = key.chars();
@@ -29,7 +30,8 @@ impl Japanese {
                 }
             }
         }
-        let words = WordReadings::load(&directory.join("edict.txt"))?;
+        let source = super::resources::require(directory, &["edict.txt"])?;
+        let words = WordReadings::from_text(&source, "edict.txt")?;
         Ok(Self {
             phones,
             kana,
@@ -119,18 +121,38 @@ impl Japanese {
 }
 
 fn romaji(directory: &Path) -> Result<PhoneTable> {
-    let mut table = PhoneTable::load(&directory.join("japanese-romaji-dict.txt"), false)?;
-    for line in read(&directory.join("japanese-romaji-phones.txt"))?.lines() {
-        let mut fields = line.trim_start_matches('\u{feff}').split_whitespace();
-        if let (Some(phone), Some(class)) = (fields.next(), fields.next())
-            && matches!(
-                class,
-                "stop" | "fricative" | "affricate" | "aspirate" | "liquid" | "nasal" | "semivowel"
-            )
-        {
-            // Syllable readings such as n -> N keep priority over literal consonants.
-            table.include_literal(phone);
-        }
+    let source = super::resources::require(directory, &["japanese-romaji-dict.txt"])?;
+    let mut table = PhoneTable::from_text(&source, false, "japanese-romaji-dict.txt");
+    // 辅音按单音素也能唱：旧版词典列在 japanese-romaji-phones.txt，
+    // 新版只给 phoneme-table.tsv，缺文件时按类别从表里生成。
+    let consonants: Vec<String> =
+        match super::resources::read_first(directory, &["japanese-romaji-phones.txt"]) {
+            Some((text, _)) => text
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.trim_start_matches('\u{feff}').split_whitespace();
+                    let phone = fields.next()?;
+                    let class = fields.next()?;
+                    matches!(
+                        class,
+                        "stop"
+                            | "fricative"
+                            | "affricate"
+                            | "aspirate"
+                            | "liquid"
+                            | "nasal"
+                            | "semivowel"
+                    )
+                    .then(|| phone.to_owned())
+                })
+                .collect(),
+            None => super::resources::PhonemeTable::load(directory)
+                .map(|table| table.consonants("Japanese", false))
+                .unwrap_or_default(),
+        };
+    for phone in consonants {
+        // Syllable readings such as n -> N keep priority over literal consonants.
+        table.include_literal(&phone);
     }
     Ok(table)
 }

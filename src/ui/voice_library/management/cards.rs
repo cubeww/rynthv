@@ -27,7 +27,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, entry: &VoiceCatalogEntry, state:
                     rect.min + vec2(0.0, 4.0),
                     Vec2::splat(if compact { 60.0 } else { 80.0 }),
                 );
-                artwork::paint(ui, art, entry.icon_path.as_deref());
+                artwork::paint_avatar(ui, art, entry.icon_path.as_deref());
                 let origin = pos2(art.right() + 18.0, rect.top() + 3.0);
                 let end = rect.right() - if compact { 30.0 } else { 174.0 };
                 let name = Rect::from_min_max(origin, pos2(end, origin.y + 26.0));

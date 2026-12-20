@@ -285,6 +285,38 @@ impl Player {
         self.state.underruns.load(Ordering::Relaxed)
     }
 
+    /// 设备/流失效后就地重建：丢掉旧流、清掉粘住的错误、重新查默认设备。
+    ///
+    /// Android 上换音频路由（插拔耳机、切蓝牙、来电占麦、息屏）会让 AAudio/Oboe
+    /// 把流判成 `DeviceNotAvailable`，而 cpal 的错误是"粘住"的 —— 不重建的话
+    /// 之后每次 start_output 都直接返回同一个错误，表现为"重启 App 才会响"。
+    pub fn recover(&mut self) -> Result<(), AudioError> {
+        self.stream = None;
+        self.state.clear_failure();
+        if let Some(device) = cpal::default_host().default_output_device()
+            && let Ok(supported) = device.default_output_config()
+        {
+            let format = supported.sample_format();
+            if matches!(
+                format,
+                cpal::SampleFormat::F32 | cpal::SampleFormat::I16 | cpal::SampleFormat::U16
+            ) {
+                let config = supported.config();
+                if config.channels != 0 && (1..=384_000).contains(&config.sample_rate) {
+                    self.device = device;
+                    self.config = config;
+                    self.sample_format = format;
+                }
+            }
+        }
+        self.start_output()
+    }
+
+    /// 失败码是否属于"重建流就能好"的那类。
+    pub fn recoverable(&self) -> bool {
+        matches!(self.state.failure_code(), 1 | 2 | 5)
+    }
+
     /// Retire the source on the control thread but keep the device stream.
     pub fn clear(&mut self) {
         self.pause();

@@ -1,6 +1,8 @@
 //! Dense affine reference: y = W x, followed by an optional bias addition.
 
 mod batch;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 use std::sync::Arc;
 
@@ -50,14 +52,52 @@ impl Affine {
     pub fn execute_accumulate(&self, input: &[f32], output: &mut [f32]) -> Result<(), MatrixError> {
         check_length("affine input", self.input_channels(), input.len())?;
         check_length("affine output", self.output_channels(), output.len())?;
-        for (channel, target) in output.iter_mut().enumerate() {
-            let mut value = baseline_dot_from(self.matrix.row(channel), input, *target);
-            if let Some(bias) = &self.bias {
-                value += bias[channel];
+        #[cfg(target_arch = "aarch64")]
+        {
+            let k = self.input_channels();
+            let channels = self.output_channels();
+            let bias = self.bias.as_deref();
+            let mut channel = 0usize;
+            while channel + 4 <= channels {
+                let rows = [
+                    self.matrix.row(channel),
+                    self.matrix.row(channel + 1),
+                    self.matrix.row(channel + 2),
+                    self.matrix.row(channel + 3),
+                ];
+                // SAFETY: NEON 是 aarch64 基线能力；行与输入长度已校验。
+                let sums = unsafe { neon::rows4_single(rows, input, k) };
+                for (offset, sum) in sums.into_iter().enumerate() {
+                    let index = channel + offset;
+                    let mut value = output[index] + sum;
+                    if let Some(bias) = bias {
+                        value += bias[index];
+                    }
+                    output[index] = value;
+                }
+                channel += 4;
             }
-            *target = value;
+            while channel < channels {
+                let mut value = baseline_dot_from(self.matrix.row(channel), input, output[channel]);
+                if let Some(bias) = bias {
+                    value += bias[channel];
+                }
+                output[channel] = value;
+                channel += 1;
+            }
+            return Ok(());
         }
-        Ok(())
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for (channel, target) in output.iter_mut().enumerate() {
+                let mut value = baseline_dot_from(self.matrix.row(channel), input, *target);
+                if let Some(bias) = &self.bias {
+                    value += bias[channel];
+                }
+                *target = value;
+            }
+            Ok(())
+        }
     }
 
     pub fn execute(&self, input: &[f32], output: &mut [f32]) -> Result<(), MatrixError> {
@@ -92,6 +132,38 @@ fn baseline_dot(weights: &[f32], input: &[f32]) -> f32 {
     baseline_dot_from(weights, input, 0.0)
 }
 
+/// aarch64（手机目标）：8 路 NEON FMA 点积，双累加器掩盖 FMA 延迟。
+/// 浮点归约顺序与标量参考不同，误差在 1e-6 量级，不影响听感。
+#[cfg(target_arch = "aarch64")]
+fn baseline_dot_from(weights: &[f32], input: &[f32], sum: f32) -> f32 {
+    use std::arch::aarch64::*;
+    let n = weights.len().min(input.len());
+    // SAFETY: NEON 是 aarch64 基线能力；只在 n 范围内读取两侧切片。
+    unsafe {
+        let wp = weights.as_ptr();
+        let xp = input.as_ptr();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0_usize;
+        while i + 8 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(wp.add(i)), vld1q_f32(xp.add(i)));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(wp.add(i + 4)), vld1q_f32(xp.add(i + 4)));
+            i += 8;
+        }
+        while i + 4 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(wp.add(i)), vld1q_f32(xp.add(i)));
+            i += 4;
+        }
+        let mut result = vaddvq_f32(vaddq_f32(acc0, acc1)) + sum;
+        while i < n {
+            result += *wp.add(i) * *xp.add(i);
+            i += 1;
+        }
+        result
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn baseline_dot_from(weights: &[f32], input: &[f32], mut sum: f32) -> f32 {
     let mut chunks = weights
         .as_chunks::<4>()

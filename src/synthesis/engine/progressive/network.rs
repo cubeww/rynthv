@@ -38,6 +38,9 @@ impl<'tree> Network<'tree> {
                 Ok(Self::Dds(Box::new(models::dds_timbre(voice)?)))
             }
             VoiceFamily::Sv2 => Ok(Self::Sv2(Box::new(TimbreNetwork::prepare(tree)?))),
+            VoiceFamily::R1Std | VoiceFamily::R2Std => Err(crate::synthesis::voice::VoiceError::new(
+                "标准版(STD)声库使用单元合成引擎，本机未包含该引擎",
+            )),
         }
     }
 
@@ -80,8 +83,17 @@ impl<'tree> Network<'tree> {
                     acoustic.pitch.pitch.len(),
                 )?;
                 let features = network.prepare_frame_features(
-                    &prepared.phrase.notes,
-                    &prepared.phones,
+                    &TimbreRequest {
+                        notes: &prepared.phrase.notes,
+                        phones: &prepared.phones,
+                        midi_pitch: &acoustic.pitch.pitch,
+                        note_modulation: &acoustic.modulation()?,
+                        phone_impulses: None,
+                        frame_controls: controls.frames.as_deref(),
+                        primary_style_weights: controls.pronunciation.as_ref(),
+                        secondary_style_weights: controls.timbre.as_ref(),
+                        requested_frame: 0,
+                    },
                     prepared.sv2_features()?.1,
                 )?;
                 Ok(PreparedFrames::Sv2 {

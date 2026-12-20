@@ -2,6 +2,7 @@ mod phonemes;
 mod publication;
 mod runner;
 mod scheduling;
+mod standard;
 mod state;
 mod visuals;
 
@@ -108,16 +109,24 @@ impl Worker {
         let dispatch = Arc::clone(&control);
         thread::Builder::new()
             .name("synthesis-worker".into())
+            // 长乐句的模型执行是深递归 + 大张量，默认 2 MB 栈在真机上会踩爆；
+            // 64 MB 只是保留地址空间，按页实际提交。
+            .stack_size(64 << 20)
             .spawn(move || {
                 let _wake = WakeOnExit(repaint.clone());
-                run(
-                    path,
-                    dictionaries,
-                    commands,
-                    Events::new(events, repaint),
-                    running,
-                    dispatch,
-                );
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(
+                        path,
+                        dictionaries,
+                        commands,
+                        Events::new(events, repaint),
+                        running,
+                        dispatch,
+                    );
+                }));
+                if result.is_err() {
+                    crate::diagnostics::note("合成线程发生 panic（详细栈见上面的 PANIC 行）");
+                }
             })
             .map_err(|error| format!("无法启动合成线程：{error}"))?;
         Ok(Self {

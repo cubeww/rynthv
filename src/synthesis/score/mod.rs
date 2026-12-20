@@ -9,7 +9,7 @@ mod automation;
 mod context;
 mod lyrics;
 mod options;
-mod owner;
+pub mod owner;
 mod performance;
 mod pitch;
 mod pronunciation;

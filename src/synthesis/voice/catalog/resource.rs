@@ -24,6 +24,8 @@ pub(super) struct Configuration {
     pub vendor: String,
     pub version: String,
     pub languages: Vec<String>,
+    /// 声库声明的唱法名（`style_config`，逗号分隔；未声明则为空）。
+    pub styles: Vec<String>,
     pub models: ModelPresence,
 }
 
@@ -79,15 +81,37 @@ pub(super) fn configuration(directory: &Path, context: &FormatContext) -> Result
     }
     let mut configuration = None;
     let mut models = ModelPresence::default();
+    let mut file_failure = None;
     for path in files {
-        if let Some(bytes) = read_configuration(&path, context, &mut models)? {
+        // 新版声库里可能混有非歌声的 DNNI（例如乐器/附加模型）；
+        // 单个文件读不出来不立刻判定整库损坏，只要其余文件能给出完整配置就继续。
+        let bytes = match read_configuration(&path, context, &mut models) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                file_failure = Some(error);
+                continue;
+            }
+        };
+        if let Some(bytes) = bytes {
             if configuration.is_some() {
                 return Err(VoiceError::new("声库含有多个配置资源，需要明确模型路由"));
             }
             configuration = Some(parse_configuration(&bytes)?);
         }
     }
-    let mut configuration = configuration.ok_or_else(|| VoiceError::new("声库缺少名称配置资源"))?;
+    let mut configuration = configuration.ok_or_else(|| {
+        file_failure
+            .clone()
+            .unwrap_or_else(|| VoiceError::new("声库缺少名称配置资源"))
+    })?;
+    if let Some(error) = file_failure
+        && models
+            .missing(configuration.model_version)
+            .iter()
+            .any(|role| *role != "时长")
+    {
+        return Err(error);
+    }
     configuration.models = models;
     Ok(configuration)
 }
@@ -96,9 +120,10 @@ fn parse_configuration(bytes: &[u8]) -> Result<Configuration> {
     let text = std::str::from_utf8(bytes).map_err(|_| VoiceError::new("声库配置不是 UTF-8"))?;
     let mut fields = BTreeMap::new();
     for line in text.lines() {
+        // 新版 R3 SV2 声库可能把 style_config 写成空值，属于合法声明。
         let (key, value) = line
             .split_once(' ')
-            .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+            .filter(|(key, value)| !key.is_empty() && (!value.is_empty() || *key == "style_config"))
             .ok_or_else(|| VoiceError::new("不支持的声库配置行格式"))?;
         if fields.insert(key, value).is_some() {
             return Err(VoiceError::new("声库配置包含重复字段"));
@@ -110,12 +135,11 @@ fn parse_configuration(bytes: &[u8]) -> Result<Configuration> {
             .map(|value| (*value).to_owned())
             .ok_or_else(|| VoiceError::new(format!("声库配置缺少 {key}")))
     };
+    // 复用完整配置解析：新版 R3 的扩展唱法 `Soft:name=Air:scale_f0=0.5`
+    // 需要换成显示名，不能把原始声明直接塞进界面。
+    let metadata = super::super::config::VoiceConfiguration::parse(bytes)?;
     Ok(Configuration {
-        model_version: match fields.get("model-version").copied() {
-            None | Some("1") => 1,
-            Some("2") => 2,
-            _ => return Err(VoiceError::new("不支持的声库模型代际")),
-        },
+        model_version: metadata.model_version,
         name: required("name")?,
         vendor: required("vendor")?,
         version: required("version")?,
@@ -124,6 +148,7 @@ fn parse_configuration(bytes: &[u8]) -> Result<Configuration> {
             .into_iter()
             .map(|value| (*value).to_owned())
             .collect(),
+        styles: metadata.styles,
         models: ModelPresence::default(),
     })
 }

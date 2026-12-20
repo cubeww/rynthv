@@ -25,10 +25,15 @@ pub struct PcmStore {
     first_block: i64,
     ready: Vec<bool>,
     samples: [Vec<f32>; 2],
+    gates: Arc<[(f64, f64)]>,
 }
 
 impl PcmStore {
-    pub fn new(start_seconds: f64, total_samples: usize) -> Result<Self> {
+    pub fn new(
+        start_seconds: f64,
+        total_samples: usize,
+        gates: Arc<[(f64, f64)]>,
+    ) -> Result<Self> {
         let clock = Clock::new(start_seconds, total_samples)?;
         let first_block = clock.origin.div_euclid(BLOCK);
         let last_block = (clock.end - 1).div_euclid(BLOCK);
@@ -39,6 +44,7 @@ impl PcmStore {
             first_block,
             ready: vec![false; count],
             samples: std::array::from_fn(|_| vec![0.0; total_samples]),
+            gates,
         })
     }
 
@@ -47,7 +53,7 @@ impl PcmStore {
         if base.primary.len() != base.secondary.len() || dirty.start >= dirty.end {
             return Err(VoiceError::new("Invalid progressive PCM baseline"));
         }
-        let mut store = Self::new(base.start_seconds, base.primary.len())?;
+        let mut store = Self::new(base.start_seconds, base.primary.len(), base.gates.clone())?;
         store.samples = [base.primary.to_vec(), base.secondary.to_vec()];
         store.ready.fill(true);
         let first = i64::try_from(dirty.start)
@@ -59,6 +65,44 @@ impl PcmStore {
             if (first..stop).contains(&block) {
                 *ready = false;
             }
+        }
+        Ok(store)
+    }
+
+    /// 复用基线 PCM 重建新时间线：
+    /// 开头 `prefix` 个样本逐帧不变；结尾从 `old_suffix` 搬到 `suffix` 处；
+    /// 中间（改动区）设为未就绪，由渐进式游标重新合成并平滑衔接。
+    pub fn spliced(
+        base: &PcmComponents,
+        total_samples: usize,
+        gates: Arc<[(f64, f64)]>,
+        prefix: usize,
+        old_suffix: Range<usize>,
+        suffix: usize,
+    ) -> Result<Self> {
+        if base.primary.len() != base.secondary.len()
+            || prefix > suffix
+            || total_samples < suffix
+            || old_suffix.start > old_suffix.end
+            || old_suffix.end > base.primary.len()
+            || old_suffix.len() != total_samples - suffix
+        {
+            return Err(VoiceError::new("Invalid progressive PCM splice baseline"));
+        }
+        let mut store = Self::new(base.start_seconds, total_samples, gates)?;
+        store.samples[0][..prefix].copy_from_slice(&base.primary[..prefix]);
+        store.samples[1][..prefix].copy_from_slice(&base.secondary[..prefix]);
+        let tail = suffix..total_samples;
+        store.samples[0][tail.clone()].copy_from_slice(&base.primary[old_suffix.clone()]);
+        store.samples[1][tail].copy_from_slice(&base.secondary[old_suffix]);
+        let prefix_end = store.clock.origin + prefix as i64;
+        let suffix_begin = store.clock.origin + suffix as i64;
+        for (index, ready) in store.ready.iter_mut().enumerate() {
+            let block = store.first_block + index as i64;
+            let begin = (block * BLOCK).max(store.clock.origin);
+            let end = ((block + 1) * BLOCK).min(store.clock.end);
+            *ready = (begin >= store.clock.origin && end <= prefix_end)
+                || (begin >= suffix_begin && end <= store.clock.end);
         }
         Ok(store)
     }
@@ -118,6 +162,7 @@ impl PcmStore {
             start_seconds: self.clock.origin as f64 / RATE,
             primary: Arc::from(primary),
             secondary: Arc::from(secondary),
+            gates: self.gates,
         })
     }
 
@@ -168,11 +213,12 @@ impl PcmStore {
             return Ok(None);
         }
         let source = self.clock.range(begin..range.end)?;
-        let samples = self.samples[0][source.clone()]
+        let mut samples: Vec<f32> = self.samples[0][source.clone()]
             .iter()
             .zip(&self.samples[1][source])
             .map(|(&a, &b)| a + b)
             .collect();
+        super::super::components::gate_samples(&mut samples, begin as f64 / RATE, &self.gates);
         RenderedAudio::new(
             PREVIEW_SAMPLE_RATE,
             begin as f64 / RATE,

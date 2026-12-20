@@ -2,12 +2,31 @@ use super::{text, weak};
 use crate::synthesis::runtime::{ContextImportDialog, ContextImportPhase, ContextImportSource};
 use eframe::egui::*;
 
-pub(super) fn show(ui: &mut Ui, dialog: &mut ContextImportDialog) -> bool {
+/// 一帧里的交互结果：改了输入，或者要求弹内置文件浏览器。
+#[derive(Default)]
+pub(super) struct Outcome {
+    pub edited: bool,
+    pub pick_file: bool,
+}
+
+pub(super) fn show(ui: &mut Ui, dialog: &mut ContextImportDialog) -> Outcome {
     match dialog.source {
-        ContextImportSource::SessionFile => session_file(ui, dialog),
-        ContextImportSource::File => file(ui, dialog),
-        ContextImportSource::Manual => manual(ui, dialog),
-        ContextImportSource::Online => online(ui, dialog),
+        ContextImportSource::SessionFile => Outcome {
+            edited: session_file(ui, dialog),
+            pick_file: false,
+        },
+        ContextImportSource::File => Outcome {
+            edited: false,
+            pick_file: file(ui, dialog),
+        },
+        ContextImportSource::Manual => Outcome {
+            edited: manual(ui, dialog),
+            pick_file: false,
+        },
+        ContextImportSource::Online => Outcome {
+            edited: online(ui, dialog),
+            pick_file: false,
+        },
     }
 }
 
@@ -28,7 +47,7 @@ fn session_file(ui: &mut Ui, dialog: &mut ContextImportDialog) -> bool {
     if !ui.button("选择会话文件…").clicked() {
         return false;
     }
-    let mut picker = rfd::FileDialog::new().set_title("选择 Synthesizer V Studio 2 的会话文件");
+    let mut picker = crate::platform::dialog::FileDialog::new().set_title("选择 Synthesizer V Studio 2 的会话文件");
     if let Some(parent) = dialog.session_path.as_ref().and_then(|path| path.parent()) {
         picker = picker.set_directory(parent);
     }
@@ -46,20 +65,9 @@ fn file(ui: &mut Ui, dialog: &mut ContextImportDialog) -> bool {
     } else {
         weak(ui, "尚未选择文件");
     }
-    if !ui.button("选择上下文文件…").clicked() {
-        return false;
-    }
-    let mut picker = rfd::FileDialog::new()
-        .set_title("选择模型上下文文件")
-        .add_filter("模型上下文 JSON", &["json"]);
-    if let Some(parent) = dialog.file_path.as_ref().and_then(|path| path.parent()) {
-        picker = picker.set_directory(parent);
-    }
-    if let Some(path) = picker.pick_file() {
-        dialog.file_path = Some(path);
-        return true;
-    }
-    false
+    // 走应用自带的文件浏览器：Android 上没有可用的系统选择器，
+    // 内置的这套对 /sdcard 的读取也更可靠。
+    ui.button("选择上下文文件…").clicked()
 }
 
 fn manual(ui: &mut Ui, dialog: &mut ContextImportDialog) -> bool {

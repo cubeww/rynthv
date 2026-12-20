@@ -9,6 +9,11 @@ fn anchors(app: &App) -> bool {
     app.piano_tool == piano::Tool::PitchAnchor
 }
 
+/// 修改菜单里的音符级命令：只针对钢琴窗的音符选择。
+pub(super) fn notes_selected(app: &App) -> bool {
+    !phonemes::phoneme_active(app) && !lanes::parameter_active(app) && !anchors(app) && !app.editor.selected.is_empty()
+}
+
 pub(super) fn selected(app: &App) -> bool {
     if phonemes::phoneme_active(app) {
         false

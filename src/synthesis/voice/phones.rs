@@ -45,6 +45,16 @@ pub struct ResolvedPhone<'a> {
     pub used_silence_fallback: bool,
 }
 
+/// 同一个音素在旧版词典与新版声库表里的两种写法。
+fn alias(token: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    match token.strip_prefix(':') {
+        Some(rest) if !rest.is_empty() => Some(Cow::Borrowed(rest)),
+        Some(_) => None,
+        None => Some(Cow::Owned(format!(":{token}"))),
+    }
+}
+
 /// `languages` must keep the frontend's child order and `unified` must be its
 /// separate default table. This performs no lyric splitting or pronunciation.
 pub fn resolve_explicit<'a>(
@@ -61,7 +71,12 @@ pub fn resolve_explicit<'a>(
         })
         .flatten();
     let source = selected.map_or(unified, |index| languages[index]);
-    let local = source.lookup(token);
+    // 词典里的 XSAMPA 与声库表偶尔只差一个前导冒号（普通话 ng 写作 `:N` 或 `N`，
+    // 鼻化元音 `:n` 与 `n` 同理）。查不到时按别名再试一次，避免整条音轨因为
+    // 一个字母表差异失败、或者整个音节被当成静音吞掉。
+    let local = source
+        .lookup(token)
+        .or_else(|| alias(token).and_then(|alternative| source.lookup(alternative.as_ref())));
     // The local mapper passes an unknown token through unchanged.
     let mapped = local.and_then(|phone| phone.mapped_symbol).unwrap_or(token);
     let found = unified.lookup(mapped);

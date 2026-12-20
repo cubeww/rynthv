@@ -18,7 +18,7 @@ struct Context {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct VoiceContext {
     voice_name: String,
     model_version: u8,
@@ -27,6 +27,9 @@ struct VoiceContext {
     /// and process imports remain tied to their original local user and processor.
     #[serde(default)]
     machine_fingerprint: Option<String>,
+    /// 桌面版保存时会带上来源会话文件路径；安卓只读身份，忽略这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_file: Option<std::path::PathBuf>,
 }
 
 pub(super) fn read(voice_name: &str, model_version: u8) -> Result<Option<u64>> {
@@ -89,6 +92,7 @@ fn save(
         model_version,
         identity,
         machine_fingerprint,
+        session_file: None,
     };
     let path = context_path()?;
     storage::save(&path, entry)?;
@@ -96,11 +100,27 @@ fn save(
 }
 
 fn find<'a>(context: &'a Context, voice_name: &str, model_version: u8) -> Option<&'a VoiceContext> {
-    context
-        .voices
-        .iter()
-        .find(|entry| entry.voice_name == voice_name && entry.model_version == model_version)
+    // 声库目录名、配置里的名字、卡片上显示的名字可能不完全一样（空格、大小写、
+    // 全角），所以先精确比，再按归一化后的名字比。
+    let direct = context.voices.iter().find(|entry| {
+        entry.voice_name == voice_name && entry.model_version == model_version
+    });
+    if direct.is_some() {
+        return direct;
+    }
+    let wanted = normalize(voice_name);
+    context.voices.iter().find(|entry| {
+        entry.model_version == model_version && normalize(&entry.voice_name) == wanted
+    })
 }
+
+fn normalize(name: &str) -> String {
+    name.chars()
+        .filter(|character| !character.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 
 fn validate(context: &Context) -> Result<()> {
     for (index, entry) in context.voices.iter().enumerate() {

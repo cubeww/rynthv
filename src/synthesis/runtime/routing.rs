@@ -87,8 +87,9 @@ impl Runtime {
                 let entry = self.library.entry(&key).ok_or("声库不在当前目录中")?;
                 let dictionaries = self
                     .dictionaries()
-                    .filter(|p| p.is_dir())
-                    .ok_or("请设置有效的 clf-data 词典目录")?;
+                    .filter(|p| p.is_dir()).ok_or(
+                    "找不到发音词典：词典不再随安装包内置，请把 clf-data 文件夹放到 RynthV/Dictionaries 里（或在设置里选择词典目录）",
+                )?;
                 worker::Worker::spawn(
                     entry.directory.clone(),
                     dictionaries.to_owned(),

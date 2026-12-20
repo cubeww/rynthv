@@ -105,14 +105,7 @@ impl AnalysisBank {
                 checkpoint()?;
             }
             let window = &self.pending[frame * BANDS..][..TAPS];
-            for (tap, &sample) in window.iter().enumerate() {
-                for (value, &weight) in target
-                    .iter_mut()
-                    .zip(&self.kernels.0[tap * BANDS..][..BANDS])
-                {
-                    *value += sample * weight;
-                }
-            }
+            accumulate_analysis(&self.kernels.0, window, target);
         }
         self.pending.drain(..frames * BANDS);
         self.finished = end;
@@ -176,12 +169,7 @@ impl SynthesisBank {
                 checkpoint()?;
             }
             let start = self.advance + frame * BANDS;
-            for (tap, weights) in self.kernels.0.as_chunks::<BANDS>().0.iter().enumerate() {
-                let target = &mut self.pending[start + tap];
-                for (&value, &weight) in input.iter().zip(weights) {
-                    *target += value * weight;
-                }
-            }
+            accumulate_synthesis(&self.kernels.0, input, &mut self.pending[start..start + TAPS]);
         }
         self.advance += subbands.len();
         if end {
@@ -226,4 +214,88 @@ fn zeroes(length: usize) -> Result<Vec<f32>> {
         .map_err(|_| VoiceError::new("Could not allocate vocoder filter output"))?;
     values.resize(length, 0.0);
     Ok(values)
+}
+
+
+/// 8 通道 65 抽头分析滤波：把标量 65×8 乘加换成 NEON FMA（两路 tap 展开）。
+#[inline]
+fn accumulate_analysis(weights: &[f32], window: &[f32], target: &mut [f32; BANDS]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let wp = weights.as_ptr();
+        let xp = window.as_ptr();
+        let mut low0 = vdupq_n_f32(0.0);
+        let mut high0 = vdupq_n_f32(0.0);
+        let mut low1 = vdupq_n_f32(0.0);
+        let mut high1 = vdupq_n_f32(0.0);
+        let mut tap = 0_usize;
+        while tap + 2 <= TAPS {
+            let a = vdupq_n_f32(*xp.add(tap));
+            let b = vdupq_n_f32(*xp.add(tap + 1));
+            let wa = wp.add(tap * BANDS);
+            let wb = wp.add((tap + 1) * BANDS);
+            low0 = vfmaq_f32(low0, vld1q_f32(wa), a);
+            high0 = vfmaq_f32(high0, vld1q_f32(wa.add(4)), a);
+            low1 = vfmaq_f32(low1, vld1q_f32(wb), b);
+            high1 = vfmaq_f32(high1, vld1q_f32(wb.add(4)), b);
+            tap += 2;
+        }
+        if tap < TAPS {
+            let a = vdupq_n_f32(*xp.add(tap));
+            let wa = wp.add(tap * BANDS);
+            low0 = vfmaq_f32(low0, vld1q_f32(wa), a);
+            high0 = vfmaq_f32(high0, vld1q_f32(wa.add(4)), a);
+        }
+        vst1q_f32(target.as_mut_ptr(), vaddq_f32(low0, low1));
+        vst1q_f32(target.as_mut_ptr().add(4), vaddq_f32(high0, high1));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        target.fill(0.0);
+        for (tap, &sample) in window.iter().enumerate() {
+            for (value, &weight) in target.iter_mut().zip(&weights[tap * BANDS..][..BANDS]) {
+                *value += sample * weight;
+            }
+        }
+    }
+}
+
+/// 8 通道 65 抽头综合滤波：输入 8 维向量常驻寄存器，每个抽头算一次点积后
+/// 累加到对应的 pending 位置（两抽头并行掩盖归约延迟）。
+#[inline]
+fn accumulate_synthesis(weights: &[f32], input: &[f32], target: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let xp = input.as_ptr();
+        let x0 = vld1q_f32(xp);
+        let x1 = vld1q_f32(xp.add(4));
+        let wp = weights.as_ptr();
+        let mut tap = 0_usize;
+        while tap + 2 <= TAPS {
+            let wa = wp.add(tap * BANDS);
+            let wb = wp.add((tap + 1) * BANDS);
+            let pa = vaddq_f32(vmulq_f32(x0, vld1q_f32(wa)), vmulq_f32(x1, vld1q_f32(wa.add(4))));
+            let pb = vaddq_f32(vmulq_f32(x0, vld1q_f32(wb)), vmulq_f32(x1, vld1q_f32(wb.add(4))));
+            target[tap] += vaddvq_f32(pa);
+            target[tap + 1] += vaddvq_f32(pb);
+            tap += 2;
+        }
+        if tap < TAPS {
+            let wa = wp.add(tap * BANDS);
+            let pa = vaddq_f32(vmulq_f32(x0, vld1q_f32(wa)), vmulq_f32(x1, vld1q_f32(wa.add(4))));
+            target[tap] += vaddvq_f32(pa);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (tap, weights) in weights.as_chunks::<BANDS>().0.iter().enumerate() {
+            let mut value = 0.0;
+            for (&sample, &weight) in input.iter().zip(weights) {
+                value += sample * weight;
+            }
+            target[tap] += value;
+        }
+    }
 }

@@ -58,6 +58,7 @@ impl Pipeline {
         let profile = crate::synthesis::profiling::parallel_work("pipeline.vocoder");
         let worker = thread::Builder::new()
             .name("rynthv-vocoder".into())
+            .stack_size(32 << 20)
             .spawn(move || {
                 execution::scope(worker_cancellation, || {
                     let result = run(

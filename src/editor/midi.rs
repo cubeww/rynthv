@@ -3,7 +3,7 @@ mod plan;
 use super::Editor;
 use crate::{
     midi::MidiFile,
-    model::{Group, GroupRef, Project, Track},
+    model::{Group, GroupRef, PitchControl, Project, Track},
 };
 use plan::ImportPlan;
 
@@ -55,6 +55,12 @@ impl Editor {
             track.disp_color = self.project.next_track_color();
             let mut group = Group::new(&track.name);
             group.notes = lane.notes;
+            // 外部格式（USTX 等）自带的音高线，转成 RynthV 的手绘音高曲线。
+            group.pitch_controls = lane
+                .curves
+                .into_iter()
+                .map(PitchControl::Curve)
+                .collect();
             let mut reference = GroupRef::new(&group, lane.end);
             reference.blick_absolute_begin = lane.start;
             reference.blick_offset = lane.start;

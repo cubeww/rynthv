@@ -20,6 +20,9 @@ pub struct GainFilter {
     work: Vec<f32>,
     first: bool,
     finished: bool,
+    /// SV2（AI 2）声码器：谐波对数幅度封顶 0 dB。原版只在这套程序里限幅，
+    /// 不限的话 `exp()` 会把预测出的大正值放大成刺耳的失真。
+    native_amplitude_limit: bool,
 }
 
 impl GainFilter {
@@ -73,11 +76,17 @@ impl GainFilter {
             work: vec![0.0; length],
             first: true,
             finished: false,
+            native_amplitude_limit: false,
         })
     }
 
     pub fn parameter_channels(&self) -> usize {
         self.factors.len() * 2
+    }
+
+    /// SV2 程序：谐波幅度按原版限制在 0 dB 以内。
+    pub fn set_native_amplitude_limit(&mut self) {
+        self.native_amplitude_limit = true;
     }
 
     pub fn reset(&mut self) {
@@ -136,7 +145,12 @@ impl GainFilter {
             self.work.fill(0.0);
             let controls = parameters.frame(frame)?;
             for (band, &factor) in self.factors.iter().enumerate() {
-                let amplitude = controls[band].exp();
+                let log_amplitude = if self.native_amplitude_limit {
+                    controls[band].min(0.0)
+                } else {
+                    controls[band]
+                };
+                let amplitude = log_amplitude.exp();
                 let phase =
                     phase_cycles[frame] * factor * TAU + controls[self.factors.len() + band];
                 if !amplitude.is_finite() || !phase.is_finite() {

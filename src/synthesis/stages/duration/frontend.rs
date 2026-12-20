@@ -204,13 +204,34 @@ pub(crate) fn postprocess(
     raw_scalar: &[f32],
     phrase_start_seconds: f64,
 ) -> Result<PhoneAllocations> {
+    // SV2 的时长头输出落在 [-1, 1]，分配前先线性映射到 [0, 1]；阻塞音
+    // （塞音/塞擦音/擦音/送气音）再加 ln(0.8) 的默认偏置。少了这两步，k/d
+    // 这类塞音的 logit 会被压得极低，在逐音符 softmax 里分不到几帧，听感
+    // 上就是辅音被吞掉。
+    let allocation: Vec<f32> = raw_scalar
+        .iter()
+        .map(|&value| value * 0.5 + 0.5)
+        .collect();
     postprocess_typed(
         tree,
         records,
-        raw_scalar,
+        &allocation,
         FRONTEND_TYPE,
         phrase_start_seconds,
+        Some(OBSTRUENT_BIAS),
     )
+}
+
+/// 阻塞音时长 logit 的默认偏置 ln(0.8)。
+const OBSTRUENT_BIAS: f32 = -0.223_143_55;
+
+fn obstruent(tree: &PreparedTree, phone: &ExplicitPhone) -> Result<bool> {
+    let resolved = tree.resolve_phone(&phone.language, &phone.token)?;
+    Ok(phone.token != "sil"
+        && matches!(
+            resolved.source_class,
+            Some("stop" | "affricate" | "fricative" | "aspirate")
+        ))
 }
 
 /// Both model versions use inverse normalization, per-record softmax,
@@ -221,6 +242,7 @@ pub(crate) fn postprocess_typed(
     raw_scalar: &[f32],
     expected_type: [u8; 16],
     phrase_start_seconds: f64,
+    obstruent_bias: Option<f32>,
 ) -> Result<PhoneAllocations> {
     let frontend = tree.node(frontend_node(tree, expected_type)?)?;
     if frontend.children.len() != 4 {
@@ -256,6 +278,19 @@ pub(crate) fn postprocess_typed(
             "Duration output normalization returned invalid scalars",
         ));
     }
+    if let Some(bias) = obstruent_bias {
+        if !bias.is_finite() {
+            return Err(VoiceError::new("Invalid obstruent duration bias"));
+        }
+        for (value, phone) in transformed
+            .iter_mut()
+            .zip(records.iter().flat_map(|record| &record.phones))
+        {
+            if obstruent(tree, phone)? {
+                *value += bias;
+            }
+        }
+    }
     let mut output = Vec::with_capacity(count);
     let mut cursor = 0;
     for (record_index, record) in records.iter().enumerate() {
@@ -290,6 +325,11 @@ pub(crate) fn postprocess_typed(
             });
         }
     }
+    if obstruent_bias.is_some() {
+        // SV2 阻塞音（塞音/塞擦音/擦音/送气音）保护：softmax 偶尔只给它 0 帧，或 1 帧
+        // （5ms）根本听不见，这里从同音符内最长的音素（通常是元音）借帧补到至少 2 帧。
+        enforce_obstruent_floor(tree, records, &mut output, 2)?;
+    }
     let (step, _) = records[0].timing()?;
     super::controls::allocate_boundaries(records, output, step, phrase_start_seconds)
 }
@@ -298,4 +338,53 @@ pub(super) fn rounded_frames(value: f64) -> f64 {
     // Add a sign-matched bias and truncate; replacing this with round()
     // would change the tie rule.
     (value + f64::from_bits(0x3fdf_ffff_ffff_ffff).copysign(value)).trunc()
+}
+
+
+/// 保证每个阻塞辅音在所在音符内至少分到 `floor` 帧，不足部分从该音符内帧数最多
+/// 的其它音素扣除，音符总帧数不变。
+fn enforce_obstruent_floor(
+    tree: &PreparedTree,
+    records: &[DurationRecord],
+    durations: &mut [PhoneDuration],
+    floor: usize,
+) -> Result<()> {
+    let mut cursor = 0_usize;
+    for record in records {
+        let (step, _) = record.timing()?;
+        let count = record.phones.len();
+        let slice = &mut durations[cursor..cursor + count];
+        cursor += count;
+        if count <= 1 {
+            continue;
+        }
+        let protected: Vec<bool> = record
+            .phones
+            .iter()
+            .map(|phone| obstruent(tree, phone))
+            .collect::<Result<Vec<_>>>()?;
+        for index in 0..count {
+            if !protected[index] || slice[index].frames >= floor {
+                continue;
+            }
+            while slice[index].frames < floor {
+                let donor = (0..count)
+                    .filter(|&i| i != index && !protected[i] && slice[i].frames > 1)
+                    .max_by_key(|&i| slice[i].frames);
+                let Some(donor) = donor else {
+                    break;
+                };
+                slice[donor].frames -= 1;
+                slice[index].frames += 1;
+            }
+            slice[index].duration_seconds = slice[index].frames as f64 * step;
+            // 供体帧数变了，时长同步成帧数倍（保持秒与帧一致）。
+            for i in 0..count {
+                if i != index && !protected[i] {
+                    slice[i].duration_seconds = slice[i].frames as f64 * step;
+                }
+            }
+        }
+    }
+    Ok(())
 }

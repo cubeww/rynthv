@@ -50,6 +50,15 @@ pub(in crate::ui::piano) fn draw(app: &App, ui: &Ui, canvas: Rect, groups: &[Sce
                 colors.accent.gamma_multiply(0.5)
             },
         );
+        // 音高线只画在音符身上：音符之间的空档不连线，免得两段分开的音符
+        // 被一条直线穿过去，看着像还在唱。
+        let mut spans: Vec<(i64, i64)> = model
+            .notes
+            .iter()
+            .filter(|note| note.duration > 0)
+            .map(|note| (note.onset, note.onset + note.duration))
+            .collect();
+        spans.sort_unstable();
         for control in &model.pitch_controls {
             let PitchControl::Curve(curve) = control else {
                 continue;
@@ -62,21 +71,31 @@ pub(in crate::ui::piano) fn draw(app: &App, ui: &Ui, canvas: Rect, groups: &[Sce
             if start >= end {
                 continue;
             }
-            let mut points = Vec::new();
-            if let Some(pitch) = curve.sample(start as f64) {
-                points.push(point(start, pitch));
+            let mut segments = Vec::new();
+            for (span_start, span_end) in &spans {
+                let from = start.max(*span_start);
+                let to = end.min(*span_end);
+                if from < to {
+                    segments.push((from, to));
+                }
             }
-            points.extend(
-                curve
-                    .absolute_points()
-                    .filter(|(time, _)| *time > start && *time < end)
-                    .map(|(time, pitch)| point(time, pitch)),
-            );
-            if let Some(pitch) = curve.sample(end as f64) {
-                points.push(point(end, pitch));
-            }
-            if points.len() >= 2 {
-                painter.add(Shape::line(points, stroke));
+            for (from, to) in segments {
+                let mut points = Vec::new();
+                if let Some(pitch) = curve.sample(from as f64) {
+                    points.push(point(from, pitch));
+                }
+                points.extend(
+                    curve
+                        .absolute_points()
+                        .filter(|(time, _)| *time > from && *time < to)
+                        .map(|(time, pitch)| point(time, pitch)),
+                );
+                if let Some(pitch) = curve.sample(to as f64) {
+                    points.push(point(to, pitch));
+                }
+                if points.len() >= 2 {
+                    painter.add(Shape::line(points, stroke));
+                }
             }
         }
     }

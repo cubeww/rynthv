@@ -6,8 +6,127 @@ use super::{
 use crate::app::App;
 use eframe::egui::*;
 
+/// 竖屏/窄屏判定。
+///
+/// 必须按**物理像素**判断：egui 的 rect 是逻辑点，缩放一变它就跟着变
+/// （60% 时同一个屏幕会"变宽"一倍），按点数判断会导致缩放一调小就跳回
+/// 桌面布局、底部的 A−/A+ 跟着消失。
+pub fn compact(ui: &Ui, rect: Rect) -> bool {
+    let physical = rect.size() * ui.ctx().pixels_per_point();
+    physical.x < physical.y * 1.05 || rect.width() < 700.0
+}
+
+/// 供菜单等其它地方判断当前是不是竖屏单列布局。
+pub fn compact_ctx(ctx: &Context) -> bool {
+    let rect = ctx.content_rect();
+    let physical = rect.size() * ctx.pixels_per_point();
+    physical.x < physical.y * 1.05 || rect.width() < 700.0
+}
+
+/// 竖屏下当前显示的是哪一列。
+pub fn active_column(ctx: &Context) -> Column {
+    ctx.data(|data| data.get_temp::<Column>(Id::new("compact-column")))
+        .unwrap_or(Column::Editor)
+}
+
+/// 竖屏下切换当前显示的列（菜单、底栏共用同一份状态）。
+pub fn set_active_column(ctx: &Context, column: Column) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("compact-column"), column));
+}
+
+/// 竖屏布局：一次只显示一列，底部用图标标签切换，右侧工具列保留。
+fn show_compact(app: &mut App, ui: &mut Ui, rect: Rect) {
+    // 竖屏不再保留右侧工具列：面板切换和"设置 / 管理歌声"都挪到底部栏。
+    let body = rect;
+    let tabs_height = 42.0;
+    let tabs = Rect::from_min_max(
+        pos2(body.left(), body.bottom() - tabs_height),
+        body.max,
+    );
+    let content = Rect::from_min_max(body.min, pos2(body.right(), tabs.top() - 4.0));
+
+    let mut active = active_column(ui.ctx());
+
+    let mut area = child(ui, content, "compact-content");
+    match active {
+        Column::Editor => editor(app, &mut area),
+        other => super::panels::show(app, &mut area, other),
+    }
+
+    let mut bar = child(ui, tabs, "compact-tabs");
+    // 底部栏内容可能比屏幕宽（6 个面板 + 缩放 + 设置），套横向滚动保证每个都能点到。
+    ScrollArea::horizontal()
+        .id_salt("compact-tabs-scroll")
+        .show(&mut bar, |bar| {
+            bottom_bar(app, bar, &mut active);
+        });
+    set_active_column(ui.ctx(), active);
+}
+
+fn bottom_bar(app: &mut App, bar: &mut Ui, active: &mut Column) {
+    bar.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for column in std::iter::once(Column::Editor).chain(Column::PANELS) {
+            let button = super::icons::IconButton::new(column.icon(), column.label())
+                .size(vec2(36.0, 34.0))
+                .icon_size(19.0)
+                .selected(column == *active);
+            if ui.add(button).clicked() {
+                *active = column;
+            }
+        }
+        ui.add_space(8.0);
+        // 界面缩放：窄屏上直接给两个按钮，省得进设置翻。
+        let mut zoom = ui.ctx().zoom_factor();
+        let step = |ui: &mut Ui, zoom: &mut f32, delta: f32, label: &str| {
+            if ui
+                .add(Button::new(RichText::new(label).size(15.0)).min_size(vec2(30.0, 32.0)))
+                .clicked()
+            {
+                *zoom = (*zoom + delta).clamp(0.5, 2.0);
+            }
+        };
+        step(ui, &mut zoom, -0.1, "A−");
+        step(ui, &mut zoom, 0.1, "A+");
+        ui.add_space(6.0);
+        if ui
+            .add(
+                super::icons::IconButton::new(super::icons::Icon::Cloud, "管理歌声")
+                    .size(vec2(34.0, 34.0))
+                    .icon_size(19.0),
+            )
+            .clicked()
+        {
+            app.voice_manager = true;
+        }
+        if ui
+            .add(
+                super::icons::IconButton::new(super::icons::Icon::Settings, "设置")
+                    .size(vec2(34.0, 34.0))
+                    .icon_size(19.0),
+            )
+            .clicked()
+        {
+            app.settings = true;
+        }
+        if (zoom - app.preferences.zoom).abs() > f32::EPSILON {
+            app.preferences.zoom = zoom;
+            ui.ctx().set_zoom_factor(zoom);
+        }
+        ui.label(
+            RichText::new(format!("{:.0}%", zoom * 100.0))
+                .size(11.0)
+                .color(TEXT.gamma_multiply(0.65)),
+        );
+    });
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
+    if compact(ui, rect) {
+        show_compact(app, ui, rect);
+        return;
+    }
     let rail = Rect::from_min_max(
         pos2(rect.right() - super::tool_rail::WIDTH, rect.top()),
         rect.max,
@@ -113,9 +232,36 @@ fn editor(app: &mut App, ui: &mut Ui) {
     super::arrangement::show(app, &mut child(ui, arrangement, "arrangement"));
     piano_stack(app, &mut child(ui, piano, "piano-stack"));
     if !app.view.arrangement_collapsed && !app.piano_collapsed {
+        // 手指比鼠标粗：热区做成一条够高的横带（视觉上仍是一条细线 + 中间抓手）。
+        // 但编排面板底边贴着分隔线放了横向滚动条（最后 6 px），热区不能压过去，
+        // 否则拉滚动条会变成拉分栏。所以朝编排那一侧只留 1 px，朝钢琴一侧放宽。
+        let (up, down) = if app.view.arrangement_first {
+            (1.0, 13.0)
+        } else {
+            (13.0, 1.0)
+        };
+        let hit = Rect::from_min_max(
+            pos2(divider.left(), divider.center().y - up),
+            pos2(divider.right(), divider.center().y + down),
+        );
         let response = ui
-            .interact(divider, Id::new("main-divider"), Sense::drag())
+            .interact(hit, Id::new("main-divider"), Sense::drag())
             .on_hover_cursor(CursorIcon::ResizeVertical);
+        let active = response.dragged() || response.hovered();
+        let color = if active { GREEN } else { EDGE };
+        // 整条分隔线。
+        ui.painter().hline(
+            divider.x_range(),
+            divider.center().y,
+            Stroke::new(if active { 2.0 } else { 1.0 }, color),
+        );
+        // 中间的抓手：一段短横条，明确告诉用户这里能上下拉。
+        let pill = Rect::from_center_size(divider.center(), vec2(72.0, 5.0));
+        ui.painter().rect_filled(
+            pill,
+            2.5,
+            if active { GREEN } else { MUTED },
+        );
         if response.dragged() {
             app.view.arrangement_height = (app.view.arrangement_height
                 + response.drag_delta().y

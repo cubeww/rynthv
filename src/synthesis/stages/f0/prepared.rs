@@ -2,19 +2,66 @@
 
 use super::{
     F0Stage, TimedPhone,
-    features::{FeatureEncoding, FeatureInputs},
+    features::{ExpandedFeatures, FeatureEncoding, FeatureInputs},
     frontend::FrontendNote,
 };
 use crate::synthesis::voice::{Result, VoiceError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// 整句帧特征的展开结果。
+///
+/// SV2 的音高按音符边界分窗推理，但每窗都要同一份「整句帧特征」：展开这步是
+/// O(整句帧数 × 特征宽度) 的内存写入，分 30 窗就白做 30 遍。这里把第一次的
+/// 结果留给后续窗口复用，并用三份时长/位置表校验它确实对应同一条时间线。
+#[derive(Clone, Debug)]
+pub struct ExpandedCache {
+    pub frames: usize,
+    pub note_durations: Vec<u32>,
+    pub positions: Vec<u32>,
+    pub phone_durations: Vec<u32>,
+    pub expanded: Arc<ExpandedFeatures>,
+}
+
+impl ExpandedCache {
+    fn matches(&self, notes: &[u32], positions: &[u32], phones: &[u32]) -> bool {
+        self.note_durations == notes && self.positions == positions && self.phone_durations == phones
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PreparedPitchFeatures {
     pub encoding: FeatureEncoding,
     pub transpose: Arc<[f32]>,
+    expanded: Arc<OnceLock<ExpandedCache>>,
 }
 
 impl PreparedPitchFeatures {
+    /// 取出（必要时首次展开并记下）整句帧特征。
+    pub fn expanded_features(
+        &self,
+        notes: &[u32],
+        positions: &[u32],
+        phones: &[u32],
+        build: impl FnOnce() -> Result<ExpandedFeatures>,
+    ) -> Result<Arc<ExpandedFeatures>> {
+        if let Some(cache) = self.expanded.get() {
+            if cache.matches(notes, positions, phones) {
+                return Ok(cache.expanded.clone());
+            }
+            return Ok(Arc::new(build()?));
+        }
+        let expanded = Arc::new(build()?);
+        let frames = expanded.frames;
+        let _ = self.expanded.set(ExpandedCache {
+            frames,
+            note_durations: notes.to_vec(),
+            positions: positions.to_vec(),
+            phone_durations: phones.to_vec(),
+            expanded: expanded.clone(),
+        });
+        Ok(expanded)
+    }
+
     pub fn reuse_rows_from(
         &self,
         previous: &Self,
@@ -35,6 +82,7 @@ impl PreparedPitchFeatures {
         Ok(Self {
             encoding,
             transpose: transpose.into(),
+            expanded: Arc::new(OnceLock::new()),
         })
     }
 
@@ -73,6 +121,7 @@ impl F0Stage<'_> {
         Ok(PreparedPitchFeatures {
             encoding,
             transpose,
+            expanded: Arc::new(OnceLock::new()),
         })
     }
 }

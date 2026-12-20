@@ -27,6 +27,10 @@ pub(super) fn validate_mixer(mixer: &Extra) -> Result<(), String> {
                 validate_effects(value)?;
                 true
             }
+            "choir" => {
+                super::effects::Choir::read(value)?;
+                true
+            }
             "scriptData" => true,
             _ => false,
         };
@@ -38,24 +42,7 @@ pub(super) fn validate_mixer(mixer: &Extra) -> Result<(), String> {
 }
 
 fn validate_effects(value: &Value) -> Result<(), String> {
-    let effects = value.as_object().ok_or("混音 fxParams 必须为对象")?;
-    for (name, value) in effects {
-        let label = match name.as_str() {
-            "room" => "空间定位",
-            "postRoomEq" => "均衡器",
-            "compressor" => "压缩器",
-            "reverb" => "混响",
-            _ => return Err(format!("暂不支持混音效果 fxParams.{name}")),
-        };
-        match value.get("enabled").and_then(Value::as_bool) {
-            Some(false) => {}
-            Some(true) => {
-                return Err(format!("暂不支持已启用的{label}效果（fxParams.{name}）"));
-            }
-            None => return Err(format!("混音效果 fxParams.{name}.enabled 缺失或不是布尔值")),
-        }
-    }
-    Ok(())
+    super::effects::Configuration::read(value).map(|_| ())
 }
 
 pub(super) fn validate_export_bypass(config: &Extra) -> Result<(), String> {

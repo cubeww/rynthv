@@ -94,3 +94,102 @@ impl Editor {
         self.finish();
     }
 }
+
+impl Editor {
+    /// 清除所选音符的手动音素（恢复按歌词自动读音）。
+    pub fn reset_phonemes(&mut self) -> usize {
+        if self.selected.is_empty() || self.is_editing() {
+            return 0;
+        }
+        let selected = self.selected.clone();
+        self.begin("重置音素");
+        let mut changed = 0;
+        if let Some(group) = self.group_mut() {
+            for note in &mut group.notes {
+                if selected.contains(&note.id)
+                    && (!note.phonemes.is_empty()
+                        || note.attributes.contains_key("phonemes")
+                        || note.extra.contains_key("rynthvLegacyPhonemes"))
+                {
+                    note.phonemes.clear();
+                    note.attributes.remove("phonemes");
+                    note.extra.remove("rynthvLegacyPhonemes");
+                    changed += 1;
+                }
+            }
+        }
+        self.finish();
+        changed
+    }
+
+    /// 重置所选音符的时值与音素编辑（恢复均分音节、清除时值偏移和手动音素）。
+    pub fn reset_timing_and_phonemes(&mut self) -> usize {
+        if self.selected.is_empty() || self.is_editing() {
+            return 0;
+        }
+        let selected = self.selected.clone();
+        self.begin("重置时值与音素");
+        let mut changed = 0;
+        if let Some(group) = self.group_mut() {
+            for note in &mut group.notes {
+                if !selected.contains(&note.id) {
+                    continue;
+                }
+                let mut updated = false;
+                if note
+                    .attributes
+                    .get("evenSyllableDuration")
+                    .and_then(|v| v.as_bool())
+                    != Some(true)
+                {
+                    note.attributes
+                        .insert("evenSyllableDuration".into(), true.into());
+                    updated = true;
+                }
+                if note.attributes.remove("tNoteOffset").is_some() {
+                    updated = true;
+                }
+                if note.attributes.remove("phonemes").is_some() {
+                    updated = true;
+                }
+                if !note.phonemes.is_empty() {
+                    note.phonemes.clear();
+                    updated = true;
+                }
+                if updated {
+                    changed += 1;
+                }
+            }
+        }
+        self.finish();
+        changed
+    }
+
+    /// 清除所选音符的走音（detune）偏移。
+    pub fn reset_detuned_notes(&mut self) -> usize {
+        if self.selected.is_empty() || self.is_editing() {
+            return 0;
+        }
+        let selected = self.selected.clone();
+        self.begin("重置走音音符");
+        let mut changed = 0;
+        if let Some(group) = self.group_mut() {
+            for note in &mut group.notes {
+                if !selected.contains(&note.id) {
+                    continue;
+                }
+                let detune = note
+                    .extra
+                    .get("detune")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                if detune != 0.0 {
+                    note.extra.insert("detune".into(), 0.into());
+                    changed += 1;
+                }
+            }
+        }
+        self.finish();
+        changed
+    }
+}

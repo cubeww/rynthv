@@ -46,6 +46,7 @@ impl Track {
                 duration: end - onset,
                 pitch: i32::from(note.pitch),
                 lyrics: note.lyrics,
+                pitch_curve: None,
             });
         }
         self.warn(index, ended, warnings);

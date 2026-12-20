@@ -26,6 +26,7 @@ pub(super) fn styles(app: &mut App, ui: &mut Ui) {
     let components = match family {
         Some(VoiceFamily::Sv2) => [true; 3],
         Some(VoiceFamily::Sv1 | VoiceFamily::Sv2Compatible) => [false, true, false],
+        Some(VoiceFamily::R1Std | VoiceFamily::R2Std) => [false; 3],
         None => [false; 3],
     };
     if family.is_some()

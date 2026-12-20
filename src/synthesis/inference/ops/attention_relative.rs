@@ -147,61 +147,151 @@ impl RelativeAttention {
             .checked_mul(output_width)
             .ok_or(AttentionError::InvalidDimensions)?;
         let mut output = vec![0.0; output_len];
-        let mut scores = vec![0.0; key_frames];
         let scale = 1.0 / (key_channels as f32).sqrt();
-        for query_index in 0..query_frames {
-            for head in 0..heads {
-                let query_start = query_index * query_width + head * key_channels;
-                let query = &query[query_start..query_start + key_channels];
-                for (key_index, score) in scores.iter_mut().enumerate() {
-                    let key_start = key_index * query_width + head * key_channels;
-                    *score = dot(query, &key[key_start..key_start + key_channels]) * scale;
-                    if options
-                        .key_padding_mask
-                        .is_some_and(|mask| mask[key_index] > 0.5)
-                    {
-                        *score = f32::from_bits(0xd015_02f9);
-                    }
-                    let distance =
-                        query_index as i64 + i64::from(options.position_offset) - key_index as i64;
-                    if let Some(window) = options.window.filter(|&window| window != 0)
-                        && distance.unsigned_abs() > window as u64
-                    {
-                        *score = f32::from_bits(0xd015_02f9);
-                    }
-                    if let Some(positions) = &self.positions {
-                        let position = positions.index(distance) * key_channels;
-                        // The relative dot product is not multiplied by scale.
-                        *score +=
-                            relative_dot(query, &positions.key[position..position + key_channels]);
-                    }
-                }
-                super::softmax::execute(&mut scores)
-                    .map_err(|error| AttentionError::Softmax(error.to_string()))?;
-                let output_start = query_index * output_width + head * value_channels;
-                let frame = &mut output[output_start..output_start + value_channels];
-                for (key_index, &probability) in scores.iter().enumerate() {
-                    let value_start = key_index * output_width + head * value_channels;
-                    for (channel, target) in frame.iter_mut().enumerate() {
-                        *target += probability * value[value_start + channel];
-                    }
-                }
-                // Keep the second accumulation separate to preserve rounding:
-                // first A*V finishes, then relative value terms are added.
-                if let Some(positions) = &self.positions {
-                    for (key_index, &probability) in scores.iter().enumerate() {
-                        let distance = query_index as i64 + i64::from(options.position_offset)
-                            - key_index as i64;
-                        let position = positions.index(distance) * value_channels;
-                        for (channel, target) in frame.iter_mut().enumerate() {
-                            *target += probability * positions.value[position + channel];
-                        }
-                    }
-                }
+        let positions = self.positions.as_ref();
+        // 逐 query 帧互不依赖：帧数够多时按帧切块并行（每线程自带打分缓存，
+        // 每帧内部的累加顺序与串行版本完全一致，只是并行推进不同帧）。
+        let threads = if query_frames >= 16 {
+            crate::synthesis::inference::parallel::pool().map(|pool| pool.current_num_threads())
+        } else {
+            Ok(1)
+        }
+        .unwrap_or(1);
+        if threads > 1 {
+            let grain = query_frames.div_ceil(threads).max(1);
+            let failure = std::sync::Mutex::new(None::<AttentionError>);
+            let pool = crate::synthesis::inference::parallel::pool()
+                .map_err(|error| AttentionError::Softmax(error))?;
+            pool.install(|| {
+                use rayon::prelude::*;
+                output
+                    .par_chunks_mut(grain * output_width)
+                    .enumerate()
+                    .for_each_init(
+                        || vec![0.0f32; key_frames],
+                        |scores, (chunk, rows)| {
+                            let first = chunk * grain;
+                            for (offset, frame) in rows.chunks_mut(output_width).enumerate() {
+                                if let Err(error) = attention_frame(
+                                    first + offset,
+                                    query,
+                                    key,
+                                    value,
+                                    heads,
+                                    key_channels,
+                                    value_channels,
+                                    options,
+                                    positions,
+                                    scale,
+                                    scores,
+                                    frame,
+                                ) {
+                                    if let Ok(mut slot) = failure.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(error);
+                                    }
+                                    return;
+                                }
+                            }
+                        },
+                    );
+            });
+            if let Some(error) = failure.into_inner().unwrap_or(None) {
+                return Err(error);
             }
+            return Ok(output);
+        }
+        let mut scores = vec![0.0; key_frames];
+        for (query_index, frame) in output.chunks_mut(output_width).enumerate() {
+            attention_frame(
+                query_index,
+                query,
+                key,
+                value,
+                heads,
+                key_channels,
+                value_channels,
+                options,
+                positions,
+                scale,
+                &mut scores,
+                frame,
+            )?;
         }
         Ok(output)
     }
+}
+
+/// 一个 query 帧、全部头的打分 + softmax + 加权求和。
+#[expect(clippy::too_many_arguments, reason = "注意力核心的显式输入")]
+fn attention_frame(
+    query_index: usize,
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    heads: usize,
+    key_channels: usize,
+    value_channels: usize,
+    options: AttentionOptions<'_>,
+    positions: Option<&RelativePositions>,
+    scale: f32,
+    scores: &mut [f32],
+    frame: &mut [f32],
+) -> Result<(), AttentionError> {
+    let query_width = heads * key_channels;
+    let output_width = heads * value_channels;
+    for head in 0..heads {
+        let query_start = query_index * query_width + head * key_channels;
+        let query = &query[query_start..query_start + key_channels];
+        for (key_index, score) in scores.iter_mut().enumerate() {
+            let key_start = key_index * query_width + head * key_channels;
+            *score = dot(query, &key[key_start..key_start + key_channels]) * scale;
+            if options
+                .key_padding_mask
+                .is_some_and(|mask| mask[key_index] > 0.5)
+            {
+                *score = f32::from_bits(0xd015_02f9);
+            }
+            let distance = query_index as i64 + i64::from(options.position_offset) - key_index as i64;
+            if let Some(window) = options.window.filter(|&window| window != 0)
+                && distance.unsigned_abs() > window as u64
+            {
+                *score = f32::from_bits(0xd015_02f9);
+            }
+            if let Some(positions) = positions {
+                let position = positions.index(distance) * key_channels;
+                // The relative dot product is not multiplied by scale.
+                *score += relative_dot(query, &positions.key[position..position + key_channels]);
+            }
+        }
+        super::softmax::execute(scores)
+            .map_err(|error| AttentionError::Softmax(error.to_string()))?;
+        let output_start = head * value_channels;
+        let out = &mut frame[output_start..output_start + value_channels];
+        for (key_index, &probability) in scores.iter().enumerate() {
+            let value_start = key_index * output_width + head * value_channels;
+            accumulate(
+                out,
+                probability,
+                &value[value_start..value_start + value_channels],
+            );
+        }
+        // Keep the second accumulation separate to preserve rounding:
+        // first A*V finishes, then relative value terms are added.
+        if let Some(positions) = positions {
+            for (key_index, &probability) in scores.iter().enumerate() {
+                let distance = query_index as i64 + i64::from(options.position_offset) - key_index as i64;
+                let position = positions.index(distance) * value_channels;
+                accumulate(
+                    out,
+                    probability,
+                    &positions.value[position..position + value_channels],
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 impl RelativePositions {
@@ -227,14 +317,110 @@ fn transpose(matrix: &DenseMatrix) -> Arc<[f32]> {
     output.into()
 }
 
+/// aarch64 上 q·k 是全曲最热的点积（每帧每头一遍），用 8 路 NEON FMA。
+#[cfg(target_arch = "aarch64")]
+fn dot(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = left.len().min(right.len());
+    // SAFETY: NEON 是 aarch64 基线；只在 n 范围内读取两侧切片。
+    unsafe {
+        let lp = left.as_ptr();
+        let rp = right.as_ptr();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0_usize;
+        while i + 8 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(lp.add(i)), vld1q_f32(rp.add(i)));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(lp.add(i + 4)), vld1q_f32(rp.add(i + 4)));
+            i += 8;
+        }
+        while i + 4 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(lp.add(i)), vld1q_f32(rp.add(i)));
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            sum += *lp.add(i) * *rp.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter()
         .zip(right)
         .fold(0.0, |sum, (&a, &b)| sum + a * b)
 }
 
+/// `target += factor * source`，上下文向量的加权累加，同样走 NEON FMA。
+fn accumulate(target: &mut [f32], factor: f32, source: &[f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let n = target.len().min(source.len());
+        // SAFETY: 只在 n 范围内读写；NEON 是 aarch64 基线。
+        unsafe {
+            let tp = target.as_mut_ptr();
+            let sp = source.as_ptr();
+            let f = vdupq_n_f32(factor);
+            let mut i = 0_usize;
+            while i + 8 <= n {
+                let a = vld1q_f32(tp.add(i));
+                let b = vld1q_f32(tp.add(i + 4));
+                vst1q_f32(tp.add(i), vfmaq_f32(a, f, vld1q_f32(sp.add(i))));
+                vst1q_f32(tp.add(i + 4), vfmaq_f32(b, f, vld1q_f32(sp.add(i + 4))));
+                i += 8;
+            }
+            while i < n {
+                *tp.add(i) += factor * *sp.add(i);
+                i += 1;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (target, &value) in target.iter_mut().zip(source) {
+            *target += factor * value;
+        }
+    }
+}
+
 /// Accumulate eight lanes, reduce them in a fixed pairwise order, then add the
 /// scalar remainder. Preserve this order for consistent floating-point results.
+#[cfg(target_arch = "aarch64")]
+fn relative_dot(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let blocks = left.len().min(right.len()) / 8 * 8;
+    // SAFETY: 只在 blocks 范围内读取；NEON 是 aarch64 基线。
+    unsafe {
+        let lp = left.as_ptr();
+        let rp = right.as_ptr();
+        let mut low = vdupq_n_f32(0.0);
+        let mut high = vdupq_n_f32(0.0);
+        let mut start = 0_usize;
+        while start < blocks {
+            low = vfmaq_f32(low, vld1q_f32(lp.add(start)), vld1q_f32(rp.add(start)));
+            high = vfmaq_f32(
+                high,
+                vld1q_f32(lp.add(start + 4)),
+                vld1q_f32(rp.add(start + 4)),
+            );
+            start += 8;
+        }
+        let mut sum = ((vgetq_lane_f32::<3>(high) + vgetq_lane_f32::<3>(low))
+            + (vgetq_lane_f32::<1>(high) + vgetq_lane_f32::<1>(low)))
+            + ((vgetq_lane_f32::<2>(high) + vgetq_lane_f32::<2>(low))
+                + (vgetq_lane_f32::<0>(high) + vgetq_lane_f32::<0>(low)));
+        for index in blocks..left.len() {
+            sum += *lp.add(index) * *rp.add(index);
+        }
+        sum
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn relative_dot(left: &[f32], right: &[f32]) -> f32 {
     let mut lanes = [0.0; 8];
     let blocks = left.len() / 8 * 8;

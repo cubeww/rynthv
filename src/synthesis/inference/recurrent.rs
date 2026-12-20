@@ -234,12 +234,5 @@ impl Gru {
 }
 
 fn sigmoid(input: &[f32], output: &mut [f32]) -> Result<(), InferenceError> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        ActivationOperator::Sigmoid.execute_baseline(input, output)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        ActivationOperator::Sigmoid.execute_reference(input, output)
-    }
+    ActivationOperator::Sigmoid.execute_baseline(input, output)
 }

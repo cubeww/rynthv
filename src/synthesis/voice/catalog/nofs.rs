@@ -4,10 +4,7 @@ use super::{VoiceAvailability, VoiceCatalogEntry};
 use crate::synthesis::voice::{Result, VoiceFamily, nofs};
 
 pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
-    let icon_path = path
-        .parent()
-        .map(|directory| directory.join("profile.png"))
-        .filter(|path| path.is_file());
+    let icon_path = path.parent().and_then(super::directory_icon);
     let mut entry = VoiceCatalogEntry {
         database_id: nofs::database_id(path)?,
         revision: 0,
@@ -24,6 +21,7 @@ pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
         genres: Vec::new(),
         pitch_range: None,
         languages: Vec::new(),
+        styles: Vec::new(),
         icon_path,
         availability: VoiceAvailability::Loadable,
     };
@@ -38,9 +36,18 @@ pub(super) fn entry(path: &Path) -> Result<VoiceCatalogEntry> {
                 .expect("NOFS metadata version checked");
             entry.display_name = configuration.name;
             entry.vendor = configuration.vendor;
-            entry.languages = vec![configuration.default_language];
+            entry.languages = vec![configuration.default_language.clone()];
+            entry.styles = configuration.styles.clone();
         }
-        Err(error) => entry.availability = VoiceAvailability::Unsupported(error.to_string()),
+        Err(error) => {
+            #[cfg(target_os = "android")]
+            crate::android_entry::log(format!(
+                "声库不可用：{}（{}）：{error}",
+                entry.display_name,
+                path.display()
+            ));
+            entry.availability = VoiceAvailability::Unsupported(error.to_string())
+        }
     }
     Ok(entry)
 }

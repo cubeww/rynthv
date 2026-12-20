@@ -1,4 +1,25 @@
+# Rust build outputs
 /target/
-/analysis/
-/docs/
+/apk_out/
+
+# Local Android build machine config (NDK paths); copy .cargo/config.toml.example first
+/.cargo/config.toml
+/android/debug.keystore
+/android/local.properties
+
+# Release / source-package artifacts
+/RynthV-Tracy-*.apk
+/RynthV-Tracy-*.zip
+*.apk
+*.idsig
+
+# Unused legacy bundled model archives (not referenced by code since 0.12.31)
+/assets/bundled/
+
+# Misc
+.DS_Store
+Thumbs.db
+*.log
 *.tmp
+.idea/
+.vscode/

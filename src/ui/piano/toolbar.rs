@@ -94,8 +94,52 @@ fn contents(app: &mut App, ui: &mut Ui) {
         {
             app.view.snap = !app.view.snap;
         }
+        zoom_buttons(app, ui);
         crate::ui::scale::controls::toolbar(app, ui);
     });
+}
+
+/// 手机上没有滚轮，捏合之外再给一对缩放按钮和行高切换。
+fn zoom_buttons(app: &mut App, ui: &mut Ui) {
+    ui.add_space(9.0);
+    let request = |app: &mut App, time: f32, rows: f32, ui: &Ui| {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(Id::new("piano-zoom-request"), (time, rows));
+        });
+        ui.ctx().request_repaint();
+        let _ = app;
+    };
+    for (icon, label, factor) in [
+        (Icon::ZoomOut, "缩小钢琴窗（也可双指捏合）", 1.0 / 1.45),
+        (Icon::ZoomIn, "放大钢琴窗（也可双指捏合）", 1.45),
+    ] {
+        if ui
+            .add(IconButton::new(icon, label).size(vec2(28.0, 24.0)).framed())
+            .clicked()
+        {
+            request(app, factor, 1.0, ui);
+        }
+        ui.add_space(3.0);
+    }
+    if ui
+        .add(
+            IconButton::new(Icon::ZoomRows, "切换音高行高（捏合也能调）")
+                .size(vec2(28.0, 24.0))
+                .framed(),
+        )
+        .clicked()
+    {
+        // 8 / 16 / 24 / 32 / 48 / 72 / 120：手机上看音高线要能放到很开。
+        let next = match app.view.row_height {
+            height if height < 20.0 => 24.0 / height,
+            height if height < 28.0 => 32.0 / height,
+            height if height < 40.0 => 48.0 / height,
+            height if height < 60.0 => 72.0 / height,
+            height if height < 96.0 => 120.0 / height,
+            _ => 16.0 / app.view.row_height,
+        };
+        request(app, 1.0, next, ui);
+    }
 }
 
 fn title(app: &mut App, ui: &mut Ui) {
@@ -129,7 +173,8 @@ fn title(app: &mut App, ui: &mut Ui) {
 }
 
 fn editing_tools(app: &mut App, ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), Sense::hover());
+    // 五个工具按钮各占 40px，容器必须同步加宽，否则最右的「滑动模式」会被裁掉。
+    let (rect, _) = ui.allocate_exact_size(vec2(40.0 * 5.0, 24.0), Sense::hover());
     ui.painter().rect_filled(rect, 3, BUTTON);
     let mut group = crate::ui::child(ui, rect, "piano-editing-tools");
     group.horizontal_centered(|ui| {
@@ -187,6 +232,19 @@ fn editing_tools(app: &mut App, ui: &mut Ui) {
             app.commit_lyric();
             app.piano_tool = super::Tool::PitchDraw;
             app.show_pitch = true;
+            app.status.clear();
+        }
+        if ui
+            .add(
+                IconButton::new(Icon::Pan, "滑动模式（Alt+5）：拖动只平移钢琴窗，不改音符")
+                    .size(vec2(40.0, 24.0))
+                    .grouped()
+                    .selected(app.piano_tool.is_pan()),
+            )
+            .clicked()
+        {
+            app.commit_lyric();
+            app.piano_tool = super::Tool::Pan;
             app.status.clear();
         }
     });

@@ -97,16 +97,25 @@ impl F0Stage<'_> {
         let note_durations = as_u32(&note_features.frame_counts)?;
         let phone_durations = as_u32(&phone_frames)?;
         let positions = as_u32(&note_features.frame_positions)?;
-        let expanded = self.features.expand_encoding(
-            &FrameFeatureInputs {
-                notes: &normalized_notes,
-                style: Some(&fixed_style),
-                encoding: &prepared.encoding,
-                note_durations: &note_durations,
-                note_positions: &positions,
-                phone_durations: &phone_durations,
+        // 整句帧特征按句缓存：SV2 分窗推理时每窗都要同一份展开结果，
+        // 不缓存就会把「整句帧数 × 特征宽度」的内存写入重复窗数次。
+        let expanded = prepared.expanded_features(
+            &note_durations,
+            &positions,
+            &phone_durations,
+            || {
+                self.features.expand_encoding(
+                    &FrameFeatureInputs {
+                        notes: &normalized_notes,
+                        style: Some(&fixed_style),
+                        encoding: &prepared.encoding,
+                        note_durations: &note_durations,
+                        note_positions: &positions,
+                        phone_durations: &phone_durations,
+                    },
+                    None,
+                )
             },
-            None,
         )?;
         // Keep source timing, noise and scalar smoothing on the complete owner,
         // but project only the sampler's work rows. The feature network derives
@@ -137,17 +146,19 @@ impl F0Stage<'_> {
             }
             modulation.transpose = transpose;
             let end = cursor + count;
+            // 推理窗按音符边界切分，但窗边界与音符记录偶尔会差几帧（音素
+            // 时长取整、边界微调）。跨窗的音符按窗边界裁切后参与本窗推理，
+            // 不再拒绝整段乐句。
             if cursor < frame_range.end && end > frame_range.start {
-                if cursor < frame_range.start || end > frame_range.end {
-                    return Err(VoiceError::new(
-                        "F0 work interval must include whole note records",
-                    ));
+                let clipped_start = cursor.max(frame_range.start);
+                let clipped_end = end.min(frame_range.end);
+                if clipped_end > clipped_start {
+                    syllables.push(SyllableRange {
+                        start: clipped_start - frame_range.start,
+                        end: clipped_end - frame_range.start,
+                        baseline: note.pitch + note.pitch_offset,
+                    });
                 }
-                syllables.push(SyllableRange {
-                    start: cursor - frame_range.start,
-                    end: end - frame_range.start,
-                    baseline: note.pitch + note.pitch_offset,
-                });
             }
             cursor += count;
         }

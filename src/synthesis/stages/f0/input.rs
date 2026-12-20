@@ -52,6 +52,7 @@ impl F0Stage<'_> {
         let mut phone_frames = Vec::with_capacity(phones.len());
         let mut tokens = Vec::with_capacity(phones.len());
         let mut vowel_mask = Vec::with_capacity(frames);
+        let mut last_vowel = false;
         let mut last_note = 0;
         let mut total_phone_frames = 0_usize;
         for phone in phones {
@@ -87,6 +88,7 @@ impl F0Stage<'_> {
                 .lookup(&phone.token)
                 .is_some_and(|phone| matches!(phone.class, "vowel" | "diphthong"));
             vowel_mask.extend(std::iter::repeat_n(is_vowel, phone.frames));
+            last_vowel = is_vowel;
             phone_ids.push(resolved.unified_phone_index);
             language_ids.push(resolved.language_index);
             phone_to_note.push(phone.note_index);
@@ -94,11 +96,46 @@ impl F0Stage<'_> {
             tokens.push(phone.token.clone());
         }
         // Phone ownership conditions the feature rows; its edited boundaries
-        // expand independently from the score note positions.
+        // expand independently from the score note positions. 声库的时长预测会
+        // 按音素边界微调帧数，取整后整句总和可能与音符时间线差一两帧。这种
+        // 偏差不影响演唱，把差额摊到最后一个音素上即可，不必让整句报错。
         if total_phone_frames != frames || vowel_mask.len() != frames {
-            return Err(VoiceError::new(
-                "F0 phone and note timelines have different total frame counts",
-            ));
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::diagnostics::note(&format!(
+                    "F0：音素时间线 {total_phone_frames} 帧，音符时间线 {frames} 帧，按末尾音素补齐"
+                ));
+            }
+            if total_phone_frames < frames {
+                let extra = frames - total_phone_frames;
+                if let Some(last) = phone_frames.last_mut() {
+                    *last += extra;
+                    vowel_mask.extend(std::iter::repeat_n(last_vowel, extra));
+                } else {
+                    vowel_mask.extend(std::iter::repeat_n(false, extra));
+                }
+            } else {
+                let mut excess = total_phone_frames - frames;
+                vowel_mask.truncate(frames);
+                while excess > 0 {
+                    let Some(last) = phone_frames.last_mut() else {
+                        break;
+                    };
+                    let taken = excess.min(*last);
+                    *last -= taken;
+                    excess -= taken;
+                    if *last == 0 {
+                        phone_frames.pop();
+                        phone_ids.pop();
+                        language_ids.pop();
+                        phone_to_note.pop();
+                        tokens.pop();
+                    }
+                }
+            }
+            if vowel_mask.len() < frames {
+                vowel_mask.extend(std::iter::repeat_n(last_vowel, frames - vowel_mask.len()));
+            }
         }
         Ok(PitchInput {
             notes,

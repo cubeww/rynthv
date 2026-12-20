@@ -8,6 +8,7 @@ mod mixer;
 mod phonemes;
 mod playback;
 mod recordings;
+mod rendering;
 mod routing;
 mod transport;
 mod visuals;
@@ -194,6 +195,11 @@ impl Runtime {
         self.last_revision = None;
         self.aggregate_voices();
     }
+    /// 重连音频设备：丢掉旧流重建（换耳机、来电中断、息屏后没声音时点一下）。
+    pub fn restart_audio(&self) {
+        self.playback.restart_device();
+    }
+
     pub fn playback_error(&self) -> Option<String> {
         self.recording_error
             .clone()

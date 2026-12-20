@@ -4,6 +4,13 @@ use crate::synthesis::voice::{Result, VoiceError};
 
 use super::{fourier::Complex, voice_control_tension};
 
+fn note(message: String) {
+    #[cfg(target_os = "android")]
+    crate::android_entry::log(message);
+    #[cfg(not(target_os = "android"))]
+    let _ = message;
+}
+
 /// Controls applied to the learned filter spectra, before excitation filtering.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VoiceControl {
@@ -63,6 +70,8 @@ pub(super) struct SpectralControlFilter {
     frequencies: Vec<f32>,
     magnitudes: Vec<f32>,
     warped: Vec<f32>,
+    /// 每台滤波器只在第一次真正施加张力修正时打一条日志，便于现场核对量级。
+    tension_logged: bool,
 }
 
 impl SpectralControlFilter {
@@ -77,6 +86,7 @@ impl SpectralControlFilter {
                 .collect(),
             magnitudes: vec![0.0; count],
             warped: vec![0.0; count],
+            tension_logged: false,
         }
     }
 
@@ -114,17 +124,63 @@ impl SpectralControlFilter {
         }
         match self.component {
             Component::Primary => {
-                let adjusted = adjusted_shape(control.shape, voice.tension);
-                if (adjusted - control.shape).abs() > 0.01 {
-                    let ratio = voice_control_tension::log_ratio(
+                // `voice.tension` 是带符号的 LF 形状控制：负值把形状推向 0.1
+                // （脉冲更尖，高次谐波增强 = 更紧、更有力气），正值推向 3.0
+                // （高次谐波衰减 = 更松）。界面上的正张力在采样时已取反成负值，
+                // 所以这里直接使用 voice.tension，不能再取反。
+                // 基准形状先夹到 0.3..2.7：0.1 端 LF 脉冲方程会退化（ra→1e-6），
+                // 3.0 端会切到另一套形状公式，两头都容易出毛刺。
+                let base = control.shape.clamp(0.3, 2.7);
+                let adjusted = adjusted_shape(base, voice.tension);
+                if (adjusted - base).abs() > 0.01 {
+                    // 极端形状下脉冲方程可能无解；这时跳过修正，不让整段合成失败。
+                    if let Ok(ratio) = voice_control_tension::log_ratio(
                         control.f0_hz,
-                        control.shape,
+                        base,
                         adjusted,
                         self.nyquist_hz,
                         &self.frequencies,
-                    )?;
-                    for (magnitude, change) in self.warped.iter_mut().zip(ratio) {
-                        *magnitude += change;
+                    ) {
+                        let mut lowest = f32::INFINITY;
+                        let mut highest = f32::NEG_INFINITY;
+                        for (magnitude, change) in self.warped.iter_mut().zip(ratio) {
+                            // 单个谐波最多 ±1.5（约 4.5 倍）的谱形修正，再大就会
+                            // 把高频顶成毛刺，听感就是沙哑。
+                            let change = change.clamp(-1.5, 1.5);
+                            lowest = lowest.min(change);
+                            highest = highest.max(change);
+                            *magnitude += change;
+                        }
+                        if !self.tension_logged && voice.tension != 0.0 {
+                            self.tension_logged = true;
+                            note(format!(
+                                "张力：张力系数 {:.2} · LF 形状 {:.2}→{:.2} · 谱修正 {:.1}..{:.1} dB",
+                                voice.tension,
+                                base,
+                                adjusted,
+                                f64::from(lowest) * 8.685_889,
+                                f64::from(highest) * 8.685_889
+                            ));
+                        }
+                    }
+                } else if voice.tension.abs() > 0.02 {
+                    // 形状已经顶在 0.3 / 2.7 的端点上（不同声库的 LF 形状落点差别很大，
+                    // 常有声库整句都贴着同一端），再推形状没有余量，修正量恒为 0，
+                    // 听感就是「调张力没反应」。这里改用等效的高频倾斜保证方向：
+                    // 正张力（tension<0）高频上扬、更紧；负张力高频衰减、更松。
+                    let decibels = -6.0 * voice.tension;
+                    for (i, magnitude) in self.warped.iter_mut().enumerate().skip(1) {
+                        let weight = ((self.frequencies[i] - 1000.0) / 7000.0).clamp(0.0, 1.0);
+                        if weight > 0.0 {
+                            *magnitude += decibels * weight / 8.685_889;
+                        }
+                    }
+                    if !self.tension_logged && voice.tension != 0.0 {
+                        self.tension_logged = true;
+                        note(format!(
+                            "张力：张力系数 {:.2} · LF 形状 {:.2} 已到端点 · 改用高频倾斜 {:+.1} dB",
+                            voice.tension, base, decibels
+                        ));
                     }
                 }
                 for (i, value) in spectrum.iter_mut().take(count).enumerate() {
@@ -139,6 +195,9 @@ impl SpectralControlFilter {
                     / (f64::from(voice.primary_gain) + 1e-8);
                 let ratio = ratio as f32;
                 let amount = ratio.log2().abs().min(1.0);
+                // 气声支路也要跟着张力走一点：收紧时气息噪声偏亮（最多 3 dB），
+                // 放松时偏暗。张力为 0 时系数恒为 1，与 0.12.30 完全一致。
+                let tension_gain = -voice.tension * 3.0;
                 for (i, value) in spectrum.iter_mut().take(count).enumerate() {
                     let frequency = self.frequencies[i];
                     let ramp = if ratio >= 1.0 {
@@ -148,13 +207,17 @@ impl SpectralControlFilter {
                     };
                     let weight =
                         ((f64::from(ramp) * 0.3 + 0.7 - 1.0) * f64::from(amount) + 1.0) as f32;
-                    let gain = if voice.secondary_gain < 1.0 {
+                    let mut gain = if voice.secondary_gain < 1.0 {
                         f64::from((1.0 - weight) * (1.0 - voice.secondary_gain))
                             + f64::from(voice.secondary_gain)
                             + 1e-8
                     } else {
                         (f64::from(weight) * (f64::from(voice.secondary_gain) + 1e-8).ln()).exp()
                     } as f32;
+                    if tension_gain != 0.0 {
+                        let tilt = ((frequency - 500.0) / 7500.0).clamp(0.0, 1.0);
+                        gain *= 10.0_f32.powf(tension_gain * tilt / 20.0);
+                    }
                     let magnitude = self.warped[i].exp() * gain;
                     replace_magnitude(value, magnitude);
                 }
@@ -174,7 +237,9 @@ impl SpectralControlFilter {
 }
 
 fn adjusted_shape(shape: f32, control: f32) -> f32 {
-    let base = shape.clamp(0.1, 3.0);
+    // 0.1 端在 LF 脉冲里会退化（ra 直接取 1e-6），3.0 端会切到另一套形状公式，
+    // 两头都容易出毛刺，留一点余量。
+    let base = shape.clamp(0.3, 2.7);
     let control = control.clamp(-1.0, 1.0);
     let adjusted = base
         + control
@@ -191,7 +256,7 @@ fn adjusted_shape(shape: f32, control: f32) -> f32 {
     } else {
         difference
     };
-    (((difference + original + 6.7906) / -3.1276).exp() - 0.0749).clamp(0.1, 3.0)
+    (((difference + original + 6.7906) / -3.1276).exp() - 0.0749).clamp(0.3, 2.7)
 }
 
 fn piecewise(x: &[f32; 5], y: &[f32; 5], value: f32) -> f32 {

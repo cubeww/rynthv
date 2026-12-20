@@ -15,6 +15,8 @@ pub struct ChirpSynthesizer {
     input: Vec<Complex>,
     kernel: Vec<Complex>,
     roots: Vec<Complex>,
+    /// 上一次算好的 chirp 与卷积核对应哪个频率系数（同一音高连续帧整段复用）。
+    cached_angle: Option<u32>,
 }
 
 impl ChirpSynthesizer {
@@ -39,6 +41,7 @@ impl ChirpSynthesizer {
             input: buffer(fft_count)?,
             kernel: buffer(fft_count)?,
             roots,
+            cached_angle: None,
         })
     }
 
@@ -67,25 +70,32 @@ impl ChirpSynthesizer {
             return Err(VoiceError::new("Excitation Fourier input must be finite"));
         }
         self.input.fill([0.0; 2]);
-        self.kernel.fill([0.0; 2]);
         let fft_count = self.input.len();
-        for (index, chirp) in self.chirp.iter_mut().enumerate() {
-            // Evaluate -angle*n*n/2 in f64,
-            // round the argument to f32, then call the f64 sin/cos routine.
-            let phase = (index as f64 * index as f64 * (angle as f64 * -0.5)) as f32;
-            if !phase.is_finite() {
-                return Err(VoiceError::new("Excitation Fourier chirp angle overflows"));
+        // chirp 与卷积核只由频率系数决定：同一音高的连续帧可以整段复用，
+        // 逐值仍按原公式（f64 sin/cos 后转 f32）计算，不改变任何采样值。
+        if self.cached_angle != Some(angle.to_bits()) {
+            self.kernel.fill([0.0; 2]);
+            for (index, chirp) in self.chirp.iter_mut().enumerate() {
+                // Evaluate -angle*n*n/2 in f64,
+                // round the argument to f32, then call the f64 sin/cos routine.
+                let phase = (index as f64 * index as f64 * (angle as f64 * -0.5)) as f32;
+                if !phase.is_finite() {
+                    return Err(VoiceError::new("Excitation Fourier chirp angle overflows"));
+                }
+                let (sin, cos) = f64::from(phase).sin_cos();
+                *chirp = [cos as f32, -(sin as f32)];
+                self.kernel[index] = *chirp;
+                if index != 0 {
+                    self.kernel[fft_count - index] = *chirp;
+                }
             }
-            let (sin, cos) = f64::from(phase).sin_cos();
-            *chirp = [cos as f32, -(sin as f32)];
+            fft(&mut self.kernel, &self.roots, false);
+            self.cached_angle = Some(angle.to_bits());
+        }
+        for (index, chirp) in self.chirp.iter().enumerate() {
             self.input[index] = multiply([real[index], imag[index]], conjugate(*chirp));
-            self.kernel[index] = *chirp;
-            if index != 0 {
-                self.kernel[fft_count - index] = *chirp;
-            }
         }
         fft(&mut self.input, &self.roots, false);
-        fft(&mut self.kernel, &self.roots, false);
         for (input, kernel) in self.input.iter_mut().zip(&self.kernel) {
             *input = multiply(*input, *kernel);
         }

@@ -149,5 +149,16 @@ pub(super) fn menu(
                 ui.close();
             }
         }
+        if let Some(target) = super::super::deletable(app, entry) {
+            ui.separator();
+            if ui
+                .add(Button::new(RichText::new("删除声库…").color(Color32::from_rgb(226, 96, 96))))
+                .on_hover_text("从手机存储里删掉这个声库文件夹")
+                .clicked()
+            {
+                state.pending_delete = Some(target);
+                ui.close();
+            }
+        }
     });
 }

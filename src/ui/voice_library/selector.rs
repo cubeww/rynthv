@@ -24,7 +24,7 @@ pub(super) fn selected_card(app: &mut App, ui: &mut Ui) {
         StrokeKind::Inside,
     );
     let art = Rect::from_min_size(rect.min, Vec2::splat(60.0));
-    artwork::paint(ui, art, entry.and_then(|entry| entry.icon_path.as_deref()));
+    artwork::paint_avatar(ui, art, entry.and_then(|entry| entry.icon_path.as_deref()));
     let label_rect = Rect::from_min_max(
         pos2(art.right() + 8.0, rect.top()),
         rect.max - vec2(26.0, 0.0),
@@ -123,14 +123,19 @@ pub fn popup(app: &mut App, anchor: &Response) {
                         if banks.is_empty() {
                             continue;
                         }
-                        if category > 0 {
+                        // 标准版（以及暂时不可用的条目）不再单独写一行提示，
+                        // 直接跟在分组分隔线后面列出。
+                        if category == 1 || category == 2 {
                             separator(ui);
-                            let title = match category {
-                                1 => "SV2 · 版本 1 兼容歌声",
-                                2 => "SV1 原生歌声",
-                                _ => "其他歌声 · 暂不可用",
-                            };
-                            menu_row(ui, title, None, false);
+                            menu_row(
+                                ui,
+                                match category {
+                                    1 => "SV2 · 版本 1 兼容歌声",
+                                    _ => "SV1 原生歌声",
+                                },
+                                None,
+                                false,
+                            );
                         }
                         for entry in banks {
                             let selection = VoiceSelection {
@@ -267,7 +272,7 @@ fn card(ui: &mut Ui, entry: &VoiceCatalogEntry, selected: bool) -> Response {
             .rect_filled(rect, 5, if selected { BUTTON_HOVER } else { BUTTON });
     }
     let art = Rect::from_min_size(rect.min + vec2(8.0, 6.0), Vec2::splat(64.0));
-    artwork::paint(ui, art, entry.icon_path.as_deref());
+    artwork::paint_avatar(ui, art, entry.icon_path.as_deref());
     let content = Rect::from_min_max(
         pos2(art.right() + 12.0, rect.top() + 7.0),
         rect.max - vec2(6.0, 4.0),

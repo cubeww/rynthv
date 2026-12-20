@@ -24,7 +24,29 @@ pub(super) fn draw(
     let tempo = &snapshot.input.tempo;
     let active = app.editor.reference == Some(group.reference.id);
     let color = Color32::from_rgba_unmultiplied(213, 210, 213, if active { 150 } else { 78 });
-    curve(app, painter, canvas, pitch, tempo, Stroke::new(1.0, color));
+    // 只在音符范围内画：空档里模型也会给出连续 F0，画出来会让人以为
+    // 那里有声音（也就是「提前发声」的观感来源），合成侧同时也把空档压静音。
+    let ink = Stroke::new(1.0, color);
+    for note in group.notes.iter().filter(|note| !note.muted()) {
+        let Some(rect) = visible_note_rect(
+            note,
+            &group.reference,
+            canvas,
+            &app.view.piano,
+            app.view.top_pitch,
+            app.view.row_height,
+        ) else {
+            continue;
+        };
+        let bounds = Rect::from_min_max(
+            pos2(rect.left() - 4.0, canvas.top()),
+            pos2(rect.right() + 4.0, canvas.bottom()),
+        );
+        let clipped = painter.with_clip_rect(bounds.intersect(painter.clip_rect()));
+        if clipped.clip_rect().is_positive() {
+            curve(app, &clipped, canvas, pitch, tempo, ink);
+        }
+    }
     if active && !app.piano_tool.is_pitch() {
         let selected_ink = foreground(TrackColors::new(app.editor.current_track()).accent);
         // Current note rectangles affect only contrast over the selection;

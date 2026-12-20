@@ -45,6 +45,7 @@ fn unavailable_at(
             Some("一代歌声支持音高和音色重录")
         }
         Some(VoiceFamily::Sv2Compatible | VoiceFamily::Sv1) => None,
+        Some(VoiceFamily::R1Std | VoiceFamily::R2Std) => Some("标准版声库暂不支持合成"),
         None => Some("请先为当前音轨选择歌声"),
     };
     reason.or_else(|| {

@@ -1,6 +1,6 @@
 [package]
 name = "rynthv"
-version = "0.1.0"
+version = "0.12.41"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -9,22 +9,36 @@ default-run = "rynthv"
 [features]
 # Opt-in CPU timing spans; absent from normal editor builds.
 synth-profile = []
+# winit 的 Android 后端选择。cargo-apk 走 NativeActivity；若改用 Gradle
+# 方案可切到 android-game-activity（需要 androidx gamesdk）。
+android-native-activity = ["eframe/android-native-activity"]
+android-game-activity = ["eframe/android-game-activity"]
+
+[lib]
+name = "rynthv"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "rynthv"
+path = "src/main.rs"
 
 [[bin]]
 name = "rynthv-synth"
 path = "src/synthesis_cli.rs"
 
 [dependencies]
-eframe = { version = "=0.36.2", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "accesskit"] }
+# accesskit 只给桌面端开：它和 android-native-activity 互斥（eframe 里有
+# compile_error 断言），所以这里不带，桌面端在下面的 target 段补。
+eframe = { version = "=0.36.2", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
 egui_extras = { version = "=0.36.2", default-features = false, features = ["svg", "file", "image"] }
-image = { version = "=0.25.10", default-features = false, features = ["png"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "wgsl"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 uuid = { version = "=1.27.0", features = ["v4"] }
 unicode-segmentation = "=1.13.3"
 smallvec = "=1.16.2"
-rfd = { version = "=0.17.2", default-features = false }
 sha2 = "=0.11.0"
 num-bigint = "=0.5.1"
 xxhash-rust = { version = "=0.8.19", features = ["xxh3", "xxh32"] }
@@ -34,14 +48,41 @@ rayon = "=1.12.0"
 blowfish = { version = "=0.10.0", features = ["zeroize"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 midly = { version = "=0.5.3", default-features = false, features = ["std", "strict"] }
+encoding_rs = "0.8.44"
+yaml-rust2 = "0.13.2"
+# 解压 .svpk / .sfpk 声库包（本质是 zip）。
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+lzma-rs = "0.3.0"
+# 曲速检测的 FFT。
+rustfft = "=6.4.1"
 
 [target.'cfg(windows)'.dependencies]
+eframe = { version = "=0.36.2", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "accesskit"] }
 wgpu = { version = "=30.0.1", default-features = false, features = ["dx12"] }
+rfd = { version = "=0.17.2", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "=0.36.2", default-features = false, features = ["x11", "wayland"] }
+eframe = { version = "=0.36.2", default-features = false, features = ["x11", "wayland", "accesskit"] }
 wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan", "gles"] }
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
+
+# macOS 桌面端：与 Linux 同样的 wgpu 后端集合，文件对话框走 rfd 原生实现。
+[target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "=0.36.2", default-features = false, features = ["accesskit"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["metal", "vulkan", "gles"] }
+rfd = { version = "=0.17.2", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android：Vulkan 为主，GLES 兜底（部分 Mali/老 Adreno 只有 GLES3）。
+eframe = { version = "=0.36.2", default-features = false, features = ["android-native-activity"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan", "gles"] }
+android-activity = { version = "0.6.0", default-features = false }
+# 只是为了和 cpal 内部用的 ndk-context 对齐版本（由 android-activity 初始化）
+ndk-context = "0.1"
+# 用来在启动时同步探测 wgpu 适配器（enumerate_adapters 是 async）
+pollster = "0.4"
+# 查/申请存储权限（裸 JNI，不依赖 Java 侧代码）
+jni-sys = "0.3"
 
 [build-dependencies]
 find-msvc-tools = "=0.1.14"
@@ -49,3 +90,41 @@ find-msvc-tools = "=0.1.14"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# ---------------------------------------------------------------- Android APK
+[package.metadata.android]
+package = "com.rynthv.mobile"
+apk_name = "RynthV"
+build_targets = ["aarch64-linux-android"]
+assets = "assets"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_EXTERNAL_STORAGE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.WRITE_EXTERNAL_STORAGE"
+max_sdk_version = 28
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_AUDIO"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
+[package.metadata.android.application]
+label = "RynthV"
+theme = "@android:style/Theme.Material.NoActionBar.Fullscreen"
+extract_native_libs = true
+
+[package.metadata.android.application.activity]
+name = "android.app.NativeActivity"
+screen_orientation = "landscape"
+config_changes = "orientation|keyboardHidden|screenSize|density|uiMode|smallestScreenSize|screenLayout"
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "rynthv"

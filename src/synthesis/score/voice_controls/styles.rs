@@ -7,6 +7,13 @@ use crate::{
     },
 };
 
+fn log(message: &str) {
+    #[cfg(target_os = "android")]
+    crate::android_entry::log(message.to_owned());
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{message}");
+}
+
 impl PreparedVoiceControls {
     pub fn sample_styles(
         &self,
@@ -28,13 +35,18 @@ impl PreparedVoiceControls {
             .automations
             .iter()
             .flat_map(|curves| curves.vocal_mode_names_for(component));
+        // 换声库时工程里常留着上一个声库的唱法名（Teto 的 Joyful、GUMI 的 Soft…）。
+        // 以前这里直接报错让整首歌合成不出来，现在只忽略这个声库没有的唱法并记一行
+        // 日志，其余唱法照常生效。
         let mut configured = false;
         for name in fixed.chain(curves) {
             if !names.contains(name) {
-                return Err(VoiceError::new(format!(
-                    "当前声库不支持唱法 {name} 的{}参数。",
-                    component.label()
-                )));
+                log(&format!(
+                    "唱法：当前声库没有「{name}」的{}参数，已忽略（声库唱法：{}）",
+                    component.label(),
+                    names.join(" · ")
+                ));
+                continue;
             }
             configured = true;
         }
@@ -88,8 +100,20 @@ impl PreparedVoiceControls {
             }
         }
         if !active {
+            log(&format!(
+                "唱法采样：{} 组 全部为 0，本次按中性唱法合成（声库提供 {} 个唱法）",
+                component.label(),
+                names.len()
+            ));
             return Ok(None);
         }
+        let peak = values.iter().cloned().fold(0.0f32, f32::max);
+        log(&format!(
+            "唱法采样：{} 组 · 声库 {} 个唱法 · 最大权重 {:.2}",
+            component.label(),
+            names.len(),
+            peak
+        ));
         Ok(Some(Sequence::new(frames, names.len(), values)?))
     }
 }

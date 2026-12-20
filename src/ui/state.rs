@@ -10,14 +10,16 @@ pub enum Column {
     Note,
     Dictionary,
     Render,
+    Effects,
     Script,
 }
 impl Column {
-    pub const PANELS: [Self; 5] = [
+    pub const PANELS: [Self; 6] = [
         Self::Voice,
         Self::Note,
         Self::Dictionary,
         Self::Render,
+        Self::Effects,
         Self::Script,
     ];
     pub fn label(self) -> &'static str {
@@ -27,6 +29,7 @@ impl Column {
             Self::Note => "音符",
             Self::Dictionary => "词典",
             Self::Render => "渲染",
+            Self::Effects => "效果",
             Self::Script => "脚本",
         }
     }
@@ -38,6 +41,7 @@ impl Column {
             Self::Note => Icon::Notes,
             Self::Dictionary => Icon::Dictionary,
             Self::Render => Icon::Render,
+            Self::Effects => Icon::Effects,
             Self::Script => Icon::Script,
         }
     }
@@ -174,7 +178,7 @@ impl ViewState {
             && self.top_pitch.is_finite()
             && (12.0..=127.0).contains(&self.top_pitch)
             && self.row_height.is_finite()
-            && (8.0..=48.0).contains(&self.row_height)
+            && (8.0..=120.0).contains(&self.row_height)
             && [4, 8, 16, 32, 64, 128].contains(&self.grid)
             && self.phonemes_height.is_finite()
             && (64.0..=500.0).contains(&self.phonemes_height)

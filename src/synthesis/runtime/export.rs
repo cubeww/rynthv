@@ -33,7 +33,12 @@ impl ExportRequest {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        let directory = PathBuf::from(text("destination"));
+        let mut directory = PathBuf::from(text("destination"));
+        // 手机上没有默认目标文件夹的话，导出永远会报「请选择有效的目标文件夹」。
+        #[cfg(target_os = "android")]
+        if directory.as_os_str().is_empty() {
+            directory = crate::platform::default_export_directory();
+        }
         if !directory.is_dir() {
             return Err("请选择有效的目标文件夹".into());
         }

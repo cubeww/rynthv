@@ -7,8 +7,11 @@ use crate::synthesis::{
 };
 
 use super::{
-    config::TimbreLayout, records::AcousticRecords, refinement::Refinement,
-    sampling::AcousticSampler, styles::TimbreStyles,
+    config::{TimbreArchitecture, TimbreLayout},
+    records::AcousticRecords,
+    refinement::Refinement,
+    sampling::{AcousticSampler, SamplerChildren},
+    styles::TimbreStyles,
 };
 
 pub struct TimbreNetwork<'a> {
@@ -67,7 +70,24 @@ impl<'a> TimbreNetwork<'a> {
                 "Timbre sampler and session noise widths disagree",
             ));
         }
-        if refinement.input_channels() != layout.ppg_noise_channels + 2 * styles.neutral.len()
+        if !matches!(
+            (&layout.architecture, &sampler.children, &refinement),
+            (
+                TimbreArchitecture::Sixteen,
+                SamplerChildren::Sixteen(_),
+                Refinement::Sixteen(_)
+            ) | (
+                TimbreArchitecture::Nineteen { .. },
+                SamplerChildren::Nineteen(_),
+                Refinement::Nineteen(_)
+            )
+        ) {
+            return Err(VoiceError::new(
+                "Timbre root, sampler and refinement architectures disagree",
+            ));
+        }
+        if refinement.input_channels()
+            != layout.ppg_noise_channels + 2 * styles.neutral.len() + refinement.pitch_channels()
             || refinement.latent_channels() != sampler.config.timbre_prior
             || refinement.output_channels() != 256
         {

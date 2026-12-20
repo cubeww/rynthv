@@ -11,6 +11,7 @@ mod fourier;
 pub mod gain_filter;
 pub mod interpolation;
 pub mod metadata;
+pub mod noise_seeds;
 pub mod output;
 pub mod postfilter;
 mod render;

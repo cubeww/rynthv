@@ -36,6 +36,11 @@ impl RenderJob {
         super::super::execution::Cancellation::from_flag(Arc::clone(&self.cancelled))
     }
 
+    /// 标准版整句渲染需要原始取消标志（原生渲染器按标志轮询）。
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }

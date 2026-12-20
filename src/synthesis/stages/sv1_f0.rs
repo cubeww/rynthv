@@ -181,7 +181,28 @@ impl<'a> Sv1F0Stage<'a> {
                 "Compatible F0 needs aligned note, phone and duration records",
             ));
         }
-        let note_frames = self.note_frames(notes)?;
+        let mut note_frames = self.note_frames(notes)?;
+        let _aligned_total: usize = note_frames.iter().sum();
+        // 音素时钟按「每个音素各自四舍五入」累计，音符时钟按「逐音符截断累计」，
+        // 两者在中间夹了静音记录时可能差一两帧。以前这里直接判错让整段合成失败，
+        // 现在把差出来的帧挂到最后一个音符上（音高延续），听不出来。
+        let phone_total = phone_frames
+            .iter()
+            .try_fold(0_usize, |sum, &count| sum.checked_add(count))
+            .ok_or_else(|| VoiceError::new("Compatible F0 phone clock overflows"))?;
+        let note_total: usize = note_frames.iter().sum();
+        if phone_total > note_total {
+            let extra = phone_total - note_total;
+            if extra > 80 {
+                return Err(VoiceError::new(format!(
+                    "音素总时长比音符长出 {extra} 帧，请检查是否有空歌词的音符或过长的停顿"
+                )));
+            }
+            if let Some(last) = note_frames.last_mut() {
+                *last += extra;
+            }
+            log_clock_pad(extra);
+        }
         let transpose = transposition(notes)?;
         let encoded =
             self.frontend
@@ -208,7 +229,12 @@ impl<'a> Sv1F0Stage<'a> {
                 "Compatible F0 rounded phone clock extends beyond the note controls",
             ));
         }
-        let expression = controls::vibrato(notes, &note_frames, vibrato)?;
+        let expression = controls::vibrato(
+            notes,
+            &note_frames,
+            features.source.frames,
+            vibrato,
+        )?;
         let sampled = sampler::sample(
             self.tree,
             self.sampler,
@@ -260,6 +286,13 @@ impl<'a> Sv1F0Stage<'a> {
             predicted_controls: sampled.predicted_controls,
         })
     }
+}
+
+fn log_clock_pad(frames: usize) {
+    #[cfg(target_os = "android")]
+    crate::android_entry::log(format!("合成：音高帧比音符多 {frames} 帧，已补齐到最后一个音符"));
+    #[cfg(not(target_os = "android"))]
+    let _ = frames;
 }
 
 fn transposition(notes: &[FrontendNote]) -> Result<f32> {

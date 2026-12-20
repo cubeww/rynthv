@@ -71,6 +71,7 @@ impl<'a> CompatibleDurationStage<'a> {
             &prediction.scalars,
             FRONTEND_TYPE_ID,
             phrase_start_seconds,
+            None,
         )?;
         DurationResult::new(
             records,

@@ -4,7 +4,7 @@
 //! Different phoneme readings require explicit phonemes; tone-only
 //! alternatives share the score's sung pitch.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
 use crate::synthesis::voice::{Result, VoiceError};
 
@@ -20,11 +20,31 @@ pub struct MandarinLexicon {
 impl MandarinLexicon {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
-        let pinyin = pinyin::Pinyin::load(&directory.join("mandarin-xsampa-dict.txt"))?;
+        let (source, path) = super::resources::read_first(
+            directory,
+            &["mandarin-dict.txt", "mandarin-xsampa-dict.txt"],
+        )
+        .ok_or_else(|| {
+            VoiceError::new(format!(
+                "无法读取发音词典 mandarin-xsampa-dict.txt / mandarin-dict.txt：目录 {} 里没有这个文件（词典不再随安装包内置，请把 clf-data 放到 RynthV/Dictionaries 里）",
+                directory.display()
+            ))
+        })?;
+        let mut pinyin = pinyin::Pinyin::from_text(&source, &path.display().to_string())?;
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains("xsampa"))
+            && let Some(table) = super::resources::PhonemeTable::load(directory)
+        {
+            // 新版只给系统音素的 mandarin-dict.txt，按音素表换成声库用的 XSAMPA。
+            pinyin.remap(|phone| table.to_xsampa("Mandarin", phone));
+        }
+        let word_source = super::resources::require(directory, &["cedict.txt"])?;
         let word_path = directory.join("cedict.txt");
         let mut words: HashMap<String, Vec<Vec<String>>> = HashMap::new();
         let mut longest_word = 0;
-        for (index, line) in fs::read_to_string(&word_path)?.lines().enumerate() {
+        for (index, line) in word_source.lines().enumerate() {
             let line = line.trim().trim_start_matches('\u{feff}');
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -146,9 +166,8 @@ fn malformed_word(path: &Path, zero_based_line: usize) -> VoiceError {
 }
 
 fn unknown(text: &str) -> VoiceError {
-    VoiceError::new(format!(
-        "No installed Mandarin pronunciation for {text:?}; provide explicit phonemes or spaced pinyin"
-    ))
+    // 和英/日/韩等词典统一前缀，上层好判断「只是没收录」并跳过该音符。
+    super::dictionary::unknown(text)
 }
 
 fn is_han(ch: char) -> bool {

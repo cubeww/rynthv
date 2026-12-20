@@ -22,6 +22,10 @@ pub struct VocoderStage<'a> {
     pub(crate) modules: Modules,
     pub(crate) condition: VocoderCondition,
     pub(crate) positional: Option<PositionalGru>,
+    /// SV2（AI 2）程序：谐波幅度限幅 + 逐帧种子噪声。
+    sv2_program: bool,
+    /// 逐帧噪声种子（每个声学帧一个），只在 SV2 程序里有值。
+    editor_seed_source: Option<std::sync::Arc<[u64]>>,
 }
 
 /// Independently materialized neural outputs used by the signal processors.
@@ -83,7 +87,23 @@ impl<'a> VocoderStage<'a> {
             modules,
             condition,
             positional,
+            sv2_program: false,
+            editor_seed_source: None,
         })
+    }
+
+    pub(crate) fn sv2_program(&self) -> bool {
+        self.sv2_program
+    }
+
+    pub(crate) fn editor_seed_source(&self) -> Option<&[u64]> {
+        self.editor_seed_source.as_deref()
+    }
+
+    /// 按原版 AI 2 的声码器程序配置：谐波幅度封顶，噪声按帧重新起算。
+    pub fn set_sv2_program(&mut self, seeds: std::sync::Arc<[u64]>) {
+        self.sv2_program = true;
+        self.editor_seed_source = Some(seeds);
     }
 
     pub fn parameters(

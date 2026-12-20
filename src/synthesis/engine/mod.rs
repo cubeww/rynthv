@@ -9,6 +9,7 @@ mod models;
 mod pitch;
 mod prepared;
 pub mod progressive;
+pub mod standard_r2;
 mod render;
 mod voice_controls;
 

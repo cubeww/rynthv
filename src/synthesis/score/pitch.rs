@@ -12,6 +12,10 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct PreparedPitchControls {
     controls: Vec<PitchControl>,
+    /// 音符在本 owner 时间轴上的区间。音高线只在这段里生效：
+    /// 落在音符之外（两段分开的音符中间的空档）的曲线不参与合成，
+    /// 否则空档会被当成有声帧提前唱出来。
+    spans: Vec<(i64, i64)>,
     tempo: TempoMapping,
     content_offset: GlobalBlick,
     pitch_offset: i32,
@@ -22,11 +26,29 @@ impl PreparedPitchControls {
     pub(super) fn new(input: &OwnerInput, tuning_semitones: f64) -> Option<Self> {
         (!input.pitch_controls.is_empty()).then(|| Self {
             controls: input.pitch_controls.clone(),
+            spans: {
+                let mut spans: Vec<(i64, i64)> = input
+                    .notes
+                    .iter()
+                    .filter(|note| note.duration > 0)
+                    .map(|note| (note.onset.0, note.onset.0.saturating_add(note.duration)))
+                    .collect();
+                spans.sort_unstable();
+                spans
+            },
             tempo: input.tempo.clone(),
             content_offset: input.content_offset,
             pitch_offset: input.pitch_offset,
             tuning_semitones,
         })
+    }
+
+    /// 这个时间点上有没有音符（音高线只在音符身上起作用）。
+    fn inside_note(&self, local: f64) -> bool {
+        let local = local as i64;
+        self.spans
+            .iter()
+            .any(|(start, end)| local >= *start && local < *end)
     }
 
     pub fn sample(&self, origin: f64, step: f64, count: usize) -> Result<Vec<f32>> {
@@ -54,6 +76,9 @@ impl PreparedPitchControls {
                 // Curve coverage is half-open. An anchor exactly at
                 // its end remains eligible to condition that model frame.
                 if local < begin as f64 || local >= end as f64 {
+                    continue;
+                }
+                if !self.inside_note(local) {
                     continue;
                 }
                 if let Some(pitch) = curve.sample(local) {

@@ -234,9 +234,16 @@ impl<'a> ParameterStream<'a> {
             self.spectra[2].take(frames)?,
         ];
         let harmonic_parameters = self.harmonic.take(frames)?;
-        let excitation = self.excitation.drain(..frames).collect();
+        let excitation: Vec<_> = self.excitation.drain(..frames).collect();
         let metadata = self.metadata.drain(..frames).collect();
-        let voice_controls = self.voice_controls.drain(..frames).collect();
+        let mut voice_controls: Vec<SpectralControl> = self.voice_controls.drain(..frames).collect();
+        // 张力谱修正的基准形状用「真正驱动 LF 脉冲的那个形状」，也就是与激励同源的
+        // 逻辑斯蒂形状；不能再读物理特征的第 3 通道：在本移植的 72 通道布局里它
+        // 不保证落在 LF 形状的 0.1..3.0 区间，被 adjusted_shape 的端点一夹，
+        // 修正量就恒为 0（调张力听不出变化）。
+        for (control, frame) in voice_controls.iter_mut().zip(&excitation) {
+            control.shape = frame.shape;
+        }
         self.output_frames = output_frames;
         Ok(VocoderParameters {
             normalized,

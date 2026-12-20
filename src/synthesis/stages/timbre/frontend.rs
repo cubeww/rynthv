@@ -63,8 +63,7 @@ impl<'tree> TimbreNetwork<'tree> {
     ) -> Result<TimbreOutput> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("timbre.render_prepared");
-        let frames =
-            Arc::new(self.prepare_frame_features(request.notes, request.phones, features)?);
+        let frames = Arc::new(self.prepare_frame_features(request, features)?);
         self.start_prepared(request, config, frames)?
             .collect_until(end_frame)
     }
@@ -72,10 +71,11 @@ impl<'tree> TimbreNetwork<'tree> {
     /// Expand the current owner once, leaving frame projection demand-driven.
     pub fn prepare_frame_features(
         &self,
-        notes: &[FrontendNote],
-        phones: &[TimedPhone],
+        request: &TimbreRequest<'_>,
         features: &PreparedTimbreFeatures,
     ) -> Result<PreparedTimbreFrames> {
+        let notes = request.notes;
+        let phones = request.phones;
         let input = self.feature_inputs(notes, phones)?;
         let feature_config = input.network.configuration();
         if feature_config.frame_channels != 128 {
@@ -83,11 +83,7 @@ impl<'tree> TimbreNetwork<'tree> {
                 "Timbre frame feature width differs from its program",
             ));
         }
-        if feature_config.style_channels != 0 {
-            return Err(VoiceError::new(
-                "Feature note style presence or shape differs from model",
-            ));
-        }
+        let style = self.feature_style(notes.len())?;
         if features.note_count != notes.len()
             || features.phone_count != phones.len()
             || features.note_channels != feature_config.note_channels
@@ -111,16 +107,83 @@ impl<'tree> TimbreNetwork<'tree> {
         };
         let note_durations = convert(&input.notes.frame_counts)?;
         let positions = convert(&input.notes.frame_positions)?;
+        // 逐帧唱法条件：把「音色」唱法组（用户界面里的唱法/音色滑杆）按帧混进
+        // 声库的中性向量。之前这里恒为 None，等于所有唱法都被丢掉，界面怎么调
+        // 声音都一样。
+        let frame_count: usize = input.notes.frame_counts.iter().sum();
+        let condition_width = feature_config.condition_channels;
+        let mut condition_values: Vec<f32> = Vec::new();
+        if condition_width != 0 && frame_count != 0 {
+            // 逐帧唱法条件：中性向量 + 每个唱法行乘权重。权重由声库的唱法数量
+            // 决定；只要帧数或列数对不上，就整体退回中性唱法，不能因为一条
+            // 权重表不合适就让整个声库合成失败。
+            let style_weights = request
+                .secondary_style_weights
+                .or(request.primary_style_weights);
+            let width = self.styles.neutral.len();
+            let weights = style_weights.filter(|weights| {
+                weights.channels == self.styles.variants.len()
+                    && weights.frames == frame_count
+                    && weights.values.iter().all(|value| value.is_finite())
+            });
+            if weights.is_none() && style_weights.is_some() {
+                let source = style_weights.expect("checked");
+                crate::diagnostics::note(&format!(
+                    "音色：唱法权重 {} 帧 × {} 列与乐句 {} 帧 × {} 个唱法对不上，本次按中性唱法继续",
+                    source.frames, source.channels, frame_count, self.styles.variants.len()
+                ));
+            }
+            if width == condition_width {
+                let mut values = Vec::with_capacity(frame_count * width);
+                for frame in 0..frame_count {
+                    let mut row = self.styles.neutral.to_vec();
+                    if let Some(weights) = weights
+                        && let Ok(columns) = weights.frame(frame)
+                    {
+                        for (variant, &weight) in self.styles.variants.iter().zip(columns) {
+                            if weight == 0.0 {
+                                continue;
+                            }
+                            for (target, &offset) in row.iter_mut().zip(variant.iter()) {
+                                *target += offset * weight;
+                            }
+                        }
+                    }
+                    values.extend_from_slice(&row);
+                }
+                condition_values = values;
+            } else {
+                crate::diagnostics::note(&format!(
+                    "音色：唱法宽度 {} 与帧条件宽度 {} 不一致，本次按中性唱法继续",
+                    width, condition_width
+                ));
+                condition_values = self
+                    .styles
+                    .neutral
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(frame_count * condition_width)
+                    .collect();
+            }
+        }
+        let condition = (condition_width != 0 && !condition_values.is_empty()).then(|| {
+            crate::synthesis::stages::f0::features::FeatureRows {
+                rows: frame_count,
+                width: condition_width,
+                values: &condition_values,
+            }
+        });
         let expanded = input.network.expand_encoding(
             &FrameFeatureInputs {
                 notes: &input.normalized_notes,
-                style: None,
+                style: style.as_deref(),
                 encoding: features,
                 note_durations: &note_durations,
                 note_positions: &positions,
                 phone_durations: &input.phone_durations,
             },
-            None,
+            condition,
         )?;
         Ok(PreparedTimbreFrames::new(
             expanded,
@@ -167,6 +230,14 @@ impl<'tree> TimbreNetwork<'tree> {
                 impulse: request.phone_impulses.and_then(|values| values[index]),
             })
             .collect();
+        // 帧步长与噪声通道宽度由声库自己的布局决定：默认值只适用于老库，
+        // 新库（19 子节点）的 stride 不是 1，用默认值会让记录条数与特征时间线对不上。
+        let config = RecordsConfig {
+            stride: self.layout.stride,
+            ppg_width: self.layout.ppg_noise_channels,
+            timbre_width: self.layout.timbre_noise_channels,
+            ..*config
+        };
         let records = config.prepare(RecordsInput {
             phones: &acoustic_phones,
             notes: request.note_modulation,

@@ -2,14 +2,26 @@
 //! dimension always traverses taps, then inputs; no horizontal sum or FMA.
 
 mod parallel;
+// 每条目标平台一份向量内核：x86-64 用 SSE2，aarch64 用 NEON，其余走标量。
+// 三份实现的 lane 顺序完全一致，结果逐位相同。
+#[cfg(target_arch = "x86_64")]
 mod sse2;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod scalar;
 
 use super::{
     ConvolutionConfig, ConvolutionError,
     packing::{OUTPUT_BLOCK, PackedWeights},
 };
 use crate::synthesis::execution::{self, Cancellation};
+#[cfg(target_arch = "x86_64")]
 use sse2::{Output, accumulate_four, accumulate_one};
+#[cfg(target_arch = "aarch64")]
+use neon::{Output, accumulate_four, accumulate_one};
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use scalar::{Output, accumulate_four, accumulate_one};
 
 impl PackedWeights {
     pub(super) fn execute_pending(

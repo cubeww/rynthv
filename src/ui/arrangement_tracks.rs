@@ -1,4 +1,6 @@
-use super::{group_edit, theme::*, timeline::*, track_color::TrackColors};
+use super::{
+    group_edit, theme::*, timeline::*, track_color::TrackColors, track_header::TRACK_ROW,
+};
 use crate::{app::App, editor::GroupEdit, model::*};
 use eframe::egui::*;
 
@@ -8,12 +10,12 @@ pub fn show(app: &mut App, ui: &mut Ui, timeline_left: f32, scroll: f32) {
     let mut track_rects = Vec::new();
     for (index, track) in tracks.iter().enumerate() {
         let colors = TrackColors::new(track);
-        let y = rect.top() + index as f32 * 56.0 - scroll;
+        let y = rect.top() + index as f32 * TRACK_ROW - scroll;
         let head = Rect::from_min_size(
             pos2(rect.left(), y),
-            vec2(timeline_left - rect.left(), 56.0),
+            vec2(timeline_left - rect.left(), TRACK_ROW),
         );
-        let body = Rect::from_min_max(pos2(timeline_left, y), pos2(rect.right(), y + 56.0));
+        let body = Rect::from_min_max(pos2(timeline_left, y), pos2(rect.right(), y + TRACK_ROW));
         track_rects.push((track.id, body));
         if !head.intersects(rect) {
             continue;
@@ -81,6 +83,25 @@ pub fn show(app: &mut App, ui: &mut Ui, timeline_left: f32, scroll: f32) {
         for reference in references {
             group(app, ui, body, track, reference);
         }
+    }
+    // 拖动轨道时在目标行画一条落点线（画在所有行之后，免得被下一行盖住）。
+    if let Some((_, target)) =
+        ui.ctx()
+            .data(|d| d.get_temp::<(u64, usize)>(super::track_header::drag_id()))
+    {
+        let y = (rect.top() + target as f32 * TRACK_ROW - scroll)
+            .clamp(rect.top() + 1.0, rect.bottom() - 1.0);
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.hline(rect.x_range(), y, Stroke::new(2.0, GREEN));
+        painter.circle_filled(pos2(timeline_left, y), 3.5, GREEN);
+        painter.circle_filled(pos2(rect.left() + 8.0, y), 3.5, GREEN);
+        painter.text(
+            pos2(timeline_left - 8.0, y - 10.0),
+            Align2::RIGHT_BOTTOM,
+            format!("第 {} 行", target + 1),
+            FontId::proportional(11.0),
+            GREEN,
+        );
     }
     if app.group_gesture.as_ref().is_some_and(|g| g.arrangement) {
         let target = ui.input(|i| i.pointer.interact_pos()).and_then(|p| {
@@ -153,6 +174,17 @@ fn group(app: &mut App, ui: &mut Ui, body: Rect, track: &Track, reference: &Grou
                 Stroke::new(1.5, colors.highlight),
             );
         }
+    }
+    if !reference.mute {
+        super::render_progress::paint(
+            app,
+            ui,
+            track.id,
+            crate::synthesis::plan::OwnerId(reference.id),
+            region,
+            body,
+            &app.view.arrangement,
+        );
     }
     let editable = reference.blick_absolute_end >= 0;
     let response = ui.interact(

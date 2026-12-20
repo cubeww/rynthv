@@ -90,6 +90,47 @@ pub struct PreparedPhrase {
     pub visible_end_seconds: Option<f64>,
 }
 
+impl PreparedPhrase {
+    /// 真正有音符的时间区间（秒），按起点排序并合并重叠。
+    ///
+    /// 开唱前那段空档、两段分开的音符中间的空档都不在里面：模型会照着自己的
+    /// 习惯在这些地方预测出一段有声波形（尤其是音高线画过去的时候），听感就是
+    /// 音符「提前发声」。发布音频时用这些区间把门，空档一律压成静音。
+    pub fn voiced_spans(&self) -> Vec<(f64, f64)> {
+        let mut spans: Vec<(f64, f64)> = self
+            .records
+            .iter()
+            .zip(&self.notes)
+            .filter_map(|(record, note)| {
+                let onset = record
+                    .phones
+                    .iter()
+                    .find_map(|phone| phone.source_note_onset_seconds)?;
+                let total = note.duration_seconds;
+                if !(total > 0.0) || !onset.is_finite() {
+                    return None;
+                }
+                // 一个音符可能被拆成若干 part，按 part 取自己那一截。
+                let parts = record.parts.max(1) as f64;
+                let index = (record.part_index as f64).min(parts - 1.0);
+                let begin = onset + total * index / parts;
+                let end = onset + total * (index + 1.0) / parts;
+                (end > begin).then_some((begin, end))
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // 相距 40 ms 以内的两段视为连着唱，不当作空档。
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 + 0.040 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+}
+
 impl ExplicitScore {
     pub fn prepare(
         &self,
@@ -126,6 +167,9 @@ impl ExplicitScore {
                     "Score record {index} has invalid duration, pitch, syllable partition or empty phones"
                 )));
             }
+            // 声库音素表里查不到的音素不再让整条音轨合成失败：换成 sil 继续发声，
+            // 并在日志里说明是哪个音符的哪个音素被吞掉，方便回头改词典。
+            let mut tokens = Vec::with_capacity(note.phones.len());
             for phone in &note.phones {
                 phone.attributes.validate().map_err(VoiceError::new)?;
                 if phone.token.is_empty()
@@ -143,18 +187,29 @@ impl ExplicitScore {
                     || (!phone.language.is_empty()
                         && !resolved.selected_phone_set.contains(&phone.language))
                 {
-                    return Err(VoiceError::new(format!(
-                        "Score record {index}: unsupported phone {:?} in language {:?}",
+                    // 词典的字母表（系统音素或 XSAMPA）与声库音素表不一定完全
+                    // 一致：普通话 ng 写作 `:N`/`N`、韩语 a 写作 `6_o`/`a`。
+                    // 先按别名表找一次能用的写法，找不到才降级成静音。
+                    if let Some(repaired) = repair_phone(duration_tree, &phone.language, &phone.token)
+                    {
+                        crate::diagnostics::note(&format!(
+                            "音素：第 {index} 条记录的「{}」按声库表改写为「{repaired}」",
+                            phone.token
+                        ));
+                        tokens.push(repaired);
+                        continue;
+                    }
+                    crate::diagnostics::note(&format!(
+                        "音素：第 {index} 条记录的音素「{}」（语言 {}）不在声库表里，改用 sil 继续合成",
                         phone.token, phone.language
-                    )));
+                    ));
+                    tokens.push("sil".to_owned());
+                } else {
+                    tokens.push(phone.token.clone());
                 }
             }
             let frontend = FrontendNote {
-                phones: note
-                    .phones
-                    .iter()
-                    .map(|phone| phone.token.clone())
-                    .collect(),
+                phones: tokens.clone(),
                 pitch: note.pitch,
                 pitch_offset: 0.0,
                 duration_seconds: note.duration_seconds,
@@ -183,9 +238,10 @@ impl ExplicitScore {
                 phones: note
                     .phones
                     .iter()
-                    .map(|phone| ExplicitPhone {
+                    .zip(tokens.iter())
+                    .map(|(phone, token)| ExplicitPhone {
                         language: phone.language.clone(),
-                        token: phone.token.clone(),
+                        token: token.clone(),
                         source: phone.source,
                         attributes: phone.attributes,
                         source_note_onset_seconds: phone.source_note_onset_seconds,
@@ -219,4 +275,40 @@ impl ExplicitScore {
             visible_end_seconds: self.visible_end_seconds,
         })
     }
+}
+
+
+/// 声库表里查不到 `token` 时，按 `phoneme-table.tsv` 的另一种写法、冒号前缀
+/// 以及 `6_o` / `p_t` 这类组合写法逐个试，返回第一个能被声库接受的写法。
+fn repair_phone(tree: &crate::synthesis::voice::PreparedTree, language: &str, token: &str) -> Option<String> {
+    let resolves = |candidate: &str| {
+        tree.resolve_phone(language, candidate)
+            .map(|resolved| !resolved.used_silence_fallback)
+            .unwrap_or(false)
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    match token.strip_prefix(':') {
+        Some(rest) if !rest.is_empty() => candidates.push(rest.to_owned()),
+        Some(_) => {}
+        None => candidates.push(format!(":{token}")),
+    }
+    if let Some(table) = super::lyrics::resources::PhonemeTable::shared()
+        && let Some(alternate) = table.alternate(language, token)
+    {
+        if let Some(rest) = alternate.strip_prefix(':') {
+            candidates.push(rest.to_owned());
+        } else {
+            candidates.push(format!(":{alternate}"));
+        }
+        candidates.push(alternate);
+    }
+    if let Some((_, suffix)) = token.rsplit_once('_') {
+        candidates.push(suffix.to_owned());
+    }
+    if let Some((prefix, _)) = token.split_once('_') {
+        candidates.push(prefix.to_owned());
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| !candidate.is_empty() && resolves(candidate))
 }

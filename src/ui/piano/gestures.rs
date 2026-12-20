@@ -16,6 +16,11 @@ pub(super) fn start_gesture(
     };
     let modifiers = ui.input(|i| i.modifiers);
     app.commit_lyric();
+    if app.piano_tool.is_pan() {
+        // 滑动模式：整个画布只用来平移，不碰音符。
+        app.gesture = Some(Gesture::Pan { last: origin });
+        return;
+    }
     if let Some((reference, note)) = super::scene::hit_note(app, groups, rect, origin) {
         app.editor.select_reference(app.editor.track, reference.id);
         let r = note_rect(
@@ -28,9 +33,12 @@ pub(super) fn start_gesture(
         if !app.editor.selected.contains(&note.id) {
             app.editor.selected = BTreeSet::from([note.id]);
         }
-        let kind = if origin.x > r.right() - 6.0 {
+        // 手机上手指比鼠标粗得多，边缘热区要够宽，否则永远只能拖整块。
+        // 短音符按宽度的 35% 收缩，免得整个音符都变成「边缘」。
+        let edge = super::resize_edge(r.width());
+        let kind = if origin.x > r.right() - edge {
             NoteDrag::Right
-        } else if origin.x < r.left() + 6.0 {
+        } else if origin.x < r.left() + edge {
             NoteDrag::Left
         } else {
             NoteDrag::Move
@@ -101,6 +109,16 @@ pub(super) fn update_gesture(app: &mut App, ui: &Ui, rect: Rect) {
     let Some(gesture) = app.gesture.take() else {
         return;
     };
+    if let Gesture::Pan { last } = &gesture {
+        let dx = p.x - last.x;
+        let dy = p.y - last.y;
+        app.view.piano.start = (app.view.piano.start
+            - dx as f64 / app.view.piano.beat_width.max(1.0) as f64)
+            .max(0.0);
+        app.view.top_pitch = (app.view.top_pitch + dy / app.view.row_height).clamp(12.0, 127.0);
+        app.gesture = Some(Gesture::Pan { last: p });
+        return;
+    }
     let modifiers = ui.input(|i| i.modifiers);
     let snapping = app.view.snap && !(modifiers.ctrl && modifiers.alt);
     let minimum = ticks(if snapping { app.view.step() } else { 0.01 });
@@ -206,7 +224,7 @@ pub(super) fn update_gesture(app: &mut App, ui: &Ui, rect: Rect) {
             }
             app.editor.selected = selected;
         }
-        Gesture::Parameter(_) | Gesture::Pitch(_) | Gesture::Anchor(_) => {}
+        Gesture::Parameter(_) | Gesture::Pitch(_) | Gesture::Anchor(_) | Gesture::Pan { .. } => {}
     }
     app.gesture = Some(gesture);
 }

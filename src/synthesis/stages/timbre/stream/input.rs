@@ -11,6 +11,8 @@ pub(super) struct Input {
     pub first_frame: usize,
     pub features: Features,
     pub normalized_pitch: Vec<f32>,
+    /// 16 子节点细化层吃一条归一化对数音高；19 子节点为空。
+    pub refinement_pitch: Vec<f32>,
     pub impulse: Vec<f32>,
     pub pitch_hz: Vec<f32>,
     pub controls: Sequence,
@@ -65,6 +67,10 @@ impl Input {
             first_frame: 0,
             features: Features::Dense(input.frame_features.clone()),
             normalized_pitch: input.normalized_pitch.to_vec(),
+            refinement_pitch: refinement_pitch(
+                network,
+                input.pitch_hz.iter().map(|hz| hz.ln()),
+            )?,
             impulse: input.phone_impulse.to_vec(),
             pitch_hz: input.pitch_hz.to_vec(),
             controls: input.controls.clone(),
@@ -145,12 +151,21 @@ impl Input {
         let style = |weights| {
             network
                 .styles
-                .sample_frames(weights, records.total_frames, &records.low_rate_positions)
+                .sample_frames(
+                    weights,
+                    records.total_frames,
+                    records.first_frame,
+                    &records.low_rate_positions,
+                )
         };
         Ok(Self {
             first_frame: records.first_frame,
             features,
             normalized_pitch,
+            refinement_pitch: refinement_pitch(
+                network,
+                records.frames.iter().map(|frame| frame.clamped_log_hz),
+            )?,
             impulse,
             pitch_hz,
             controls,
@@ -163,6 +178,29 @@ impl Input {
             secondary_style: style(secondary_style_weights)?,
         })
     }
+}
+
+/// 16 子节点细化层的音高条件：对数音高过音高归一化器。
+fn refinement_pitch(
+    network: &TimbreNetwork<'_>,
+    values: impl Iterator<Item = f32>,
+) -> Result<Vec<f32>> {
+    if !matches!(
+        network.layout.architecture,
+        super::super::config::TimbreArchitecture::Sixteen
+    ) {
+        return Ok(Vec::new());
+    }
+    let normalizer = network
+        .tree
+        .range_normalizer(network.layout.log_pitch_normalizer)?;
+    values
+        .map(|value| {
+            normalizer
+                .normalize_scalar(0, value, true)
+                .map_err(|error| VoiceError::new(error.to_string()))
+        })
+        .collect()
 }
 
 fn scalar(values: &[f32], count: usize) -> Result<()> {

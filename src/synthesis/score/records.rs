@@ -30,7 +30,7 @@ pub(super) fn redistribute_onsets(
             let core = match family {
                 // SV1 transfers every leading non-vowel, including
                 // semivowels; silence and breath are not nuclei.
-                VoiceFamily::Sv1 => {
+                VoiceFamily::Sv1 | VoiceFamily::R1Std | VoiceFamily::R2Std => {
                     matches!(resolved.source_class, Some("vowel" | "diphthong"))
                 }
                 // SV2 treats sil/pau and language-local silence/breath

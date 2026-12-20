@@ -34,11 +34,23 @@ impl PitchTrack {
         mut prediction: PitchResult,
         frames: &[usize],
     ) -> Result<Self> {
-        if frames.len() != phrase.notes.len() {
+        let mut padded = frames.to_vec();
+        if padded.len() != phrase.notes.len() {
             return Err(VoiceError::new(
                 "Rendered pitch note clock differs from its phrase",
             ));
         }
+        // 声学前端会把音素时钟比音符多出来的几帧补到最后一个音符上（模型
+        // 输出的尾部帧并不是错误），这里按同样的规则补齐，否则整轨会因为
+        // 一帧的差被判定为「音高没覆盖完时间轴」而合成失败。
+        let model_frames = prediction.pitch.len();
+        let tracked: usize = padded.iter().sum();
+        if model_frames > tracked
+            && let Some(last) = padded.last_mut()
+        {
+            *last += model_frames - tracked;
+        }
+        let frames = padded.as_slice();
         if !phrase.start_seconds.is_finite()
             || !prediction.frame_seconds.is_finite()
             || prediction.frame_seconds <= 0.0

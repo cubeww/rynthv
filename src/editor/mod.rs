@@ -1,26 +1,39 @@
+mod audio_notes;
 mod automation;
 mod clipboard;
 mod commands;
 mod dictionary;
 mod groups;
 mod history;
+mod import_tracks;
 mod instrumental;
 mod loop_region;
 mod lyrics;
 mod midi;
 mod note_properties;
+mod ornament;
 mod performance;
 mod phoneme;
+mod quantize;
 mod retakes;
 mod time_events;
 mod transport;
 mod voice;
 mod voice_parameters;
+impl Editor {
+    /// 把另一个工程的全部音轨并进当前工程，返回（音轨数，音符数）。
+    pub fn import_tracks(&mut self, project: Project) -> (usize, usize) {
+        import_tracks::append_project_tracks(self, project)
+    }
+}
+
 pub use groups::GroupEdit;
 pub use loop_region::LoopRegion;
 pub use lyrics::{LyricSelection, split_lyrics};
 pub use midi::ImportSummary;
+pub use ornament::{OrnamentOptions, locate_ornamentation_dnni};
 pub use performance::{PerformanceParameter, PerformanceSelection};
+pub use quantize::{DEFAULT_SILENCE_THRESHOLD_INDEX, GRID_STEPS, SHORT_SILENCE_THRESHOLDS, grid_step_blicks};
 pub use retakes::RetakeSelection;
 pub use transport::Transport;
 pub use voice_parameters::{VoiceEditParameter, VoiceParameterState};

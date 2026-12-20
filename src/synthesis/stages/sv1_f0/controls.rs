@@ -154,31 +154,47 @@ pub(super) fn prepare(
 pub(super) fn vibrato(
     notes: &[FrontendNote],
     note_frames: &[usize],
+    total_frames: usize,
     values: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
     let total: usize = note_frames.iter().sum();
-    let values = match values {
-        Some(values) if values.len() == total => values.to_vec(),
-        Some(_) => {
-            return Err(VoiceError::new(
-                "DDS vibrato controls differ from its note frame count",
+    let target = total_frames.max(total);
+    // 震颤曲线是「听感」参数，长度对不上不该让整段合成失败：DDS 给的长度可能
+    // 只覆盖到最后一个音符，也可能多出尾部帧。这里统一裁/补到整段帧数。
+    let mut raw = match values {
+        Some(values) if values.len() >= target => values[..target].to_vec(),
+        Some(values) if !values.is_empty() => {
+            crate::android_entry::log(format!(
+                "DDS 震颤曲线长度 {} 与整段帧数 {} 不一致，已按最后一个值补齐",
+                values.len(),
+                target
             ));
+            let mut raw = values.to_vec();
+            let last = raw.last().copied().unwrap_or(1.0);
+            raw.resize(target, last);
+            raw
         }
-        None => notes
-            .iter()
-            .zip(note_frames)
-            .flat_map(|(note, &count)| std::iter::repeat_n(note.performance.vibrato as f32, count))
-            .collect(),
+        Some(_) => note_vibrato(notes, note_frames, target),
+        None => note_vibrato(notes, note_frames, target),
     };
-    if values.iter().any(|value| !value.is_finite()) {
+    if raw.iter().any(|value| !value.is_finite()) {
         return Err(VoiceError::new("DDS vibrato controls must be finite"));
     }
-    // Neutral modulation is one; the sampler projection takes a centered
-    // scalar. Both DDS wrappers use unit scale and zero offset by default.
-    Ok(values
-        .into_iter()
-        .map(|value| value.clamp(0.0, 2.0) - 1.0)
-        .collect())
+    for value in &mut raw {
+        *value = value.clamp(0.0, 2.0) - 1.0;
+    }
+    Ok(raw)
+}
+
+fn note_vibrato(notes: &[FrontendNote], note_frames: &[usize], target: usize) -> Vec<f32> {
+    let mut raw: Vec<f32> = notes
+        .iter()
+        .zip(note_frames)
+        .flat_map(|(note, &count)| std::iter::repeat_n(note.performance.vibrato as f32, count))
+        .collect();
+    let last = raw.last().copied().unwrap_or(1.0);
+    raw.resize(target, last);
+    raw
 }
 
 fn smooth(values: &mut [f32]) {

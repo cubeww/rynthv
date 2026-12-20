@@ -1,5 +1,8 @@
 use super::widgets::*;
-use crate::{app::App, ui::state::Column};
+use crate::{
+    app::App,
+    ui::{state::Column, theme::{MUTED, TEXT}},
+};
 use eframe::egui::*;
 
 pub(super) fn general(app: &mut App, ui: &mut Ui) {
@@ -13,12 +16,13 @@ pub(super) fn general(app: &mut App, ui: &mut Ui) {
         ui.label(format!("{percent:.0}%"));
         ui.spacing_mut().slider_width = ui.available_width().max(40.0);
         let response = ui.add(
-            Slider::new(&mut percent, 75.0..=200.0)
+            Slider::new(&mut percent, 50.0..=200.0)
                 .step_by(5.0)
                 .show_value(false),
         );
         if response.drag_stopped() || response.changed() && !response.dragged() {
             app.preferences.zoom = percent / 100.0;
+            ui.ctx().set_zoom_factor(app.preferences.zoom);
         }
         if response.dragged() {
             ui.ctx().data_mut(|data| data.insert_temp(id, percent));
@@ -33,8 +37,100 @@ pub(super) fn general(app: &mut App, ui: &mut Ui) {
         "当前使用 GPU 渲染，暂不支持切换渲染后端",
     );
     section(ui, "帮助和指导");
+    row(ui, "初始配置向导", |ui| {
+        if ui.button("重新打开向导").clicked() {
+            app.settings = false;
+            crate::ui::guide::open(app);
+        }
+    });
+    section(ui, "歌手立绘");
+    toggle(ui, "钢琴窗显示歌手立绘", &mut app.preferences.show_singer_art);
+    row(ui, "立绘透明度", |ui| {
+        let mut percent = app.preferences.portrait_opacity * 100.0;
+        ui.label(format!("{percent:.0}%"));
+        ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(40.0);
+        if ui.add(Slider::new(&mut percent, 10.0..=100.0).step_by(5.0)).changed() {
+            app.preferences.portrait_opacity = percent / 100.0;
+        }
+    });
+    row(ui, "立绘大小", |ui| {
+        let mut percent = app.preferences.portrait_scale * 100.0;
+        ui.label(format!("{percent:.0}%"));
+        ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(40.0);
+        if ui.add(Slider::new(&mut percent, 40.0..=140.0).step_by(5.0)).changed() {
+            app.preferences.portrait_scale = percent / 100.0;
+        }
+    });
+    toggle(
+        ui,
+        "播放时保持播放位置居中",
+        &mut app.preferences.center_playhead,
+    );
     toggle(ui, "显示状态栏", &mut app.preferences.show_status_bar);
     toggle(ui, "显示控件操作提示", &mut app.preferences.control_hints);
+    section(ui, "文件夹");
+    let mut project = app.preferences.project_dir.clone();
+    if folder_row(ui, "默认工程文件夹", &mut project, "内置 RynthV/Projects") == Some(FolderAction::Pick) {
+        #[cfg(target_os = "android")]
+        {
+            app.browser = Some(crate::ui::file_browser::FileBrowser::folder(
+                crate::ui::file_browser::Folder::Project,
+            ));
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(path) = crate::platform::dialog::FileDialog::new()
+            .set_title("选择默认工程文件夹")
+            .pick_folder()
+        {
+            project = path.display().to_string();
+        }
+    }
+    app.preferences.project_dir = project;
+
+    let mut export = app.preferences.export_dir.clone();
+    if folder_row(ui, "默认导出文件夹", &mut export, "内置 RynthV/Export") == Some(FolderAction::Pick) {
+        #[cfg(target_os = "android")]
+        {
+            app.browser = Some(crate::ui::file_browser::FileBrowser::folder(
+                crate::ui::file_browser::Folder::Export,
+            ));
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(path) = crate::platform::dialog::FileDialog::new()
+            .set_title("选择默认导出文件夹")
+            .pick_folder()
+        {
+            export = path.display().to_string();
+        }
+    }
+    app.preferences.export_dir = export;
+    #[cfg(target_os = "android")]
+    {
+        section(ui, "存储权限");
+        row(ui, "所有文件访问", |ui| {
+            if crate::platform::permission::has_all_files_access() {
+                ui.colored_label(Color32::from_rgb(120, 200, 120), "已允许");
+            } else if ui.button("去授权").clicked() {
+                let _ = crate::platform::permission::request_all_files_access();
+            }
+        });
+        ui.weak("Android 11 以上如果读不到 /sdcard，在这里打开「所有文件访问」。");
+        row(ui, "数据目录", |ui| {
+            ui.label(
+                crate::platform::data_root()
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        });
+        row(ui, "重新检测存储", |ui| {
+            if ui.button("重新检测").clicked() {
+                let root = crate::platform::refresh_data_root();
+                app.status = format!("数据目录：{}", root.display());
+                app.synthesis.rescan_voices();
+            }
+        });
+        ui.weak("授权后点「重新检测」，声库与工程就会回到 /sdcard/RynthV。");
+    }
     section(ui, "工作区");
     row(ui, "工具列宽度", |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 55.0).max(40.0);
@@ -45,6 +141,58 @@ pub(super) fn general(app: &mut App, ui: &mut Ui) {
             app.view = Default::default();
         }
     });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderAction {
+    Pick,
+    Clear,
+}
+
+/// 默认文件夹一行：显示路径 + 「选择…」+「用默认」。
+fn folder_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    placeholder: &str,
+) -> Option<FolderAction> {
+    let mut action = None;
+    row(ui, label, |ui| {
+        let shown = if value.trim().is_empty() {
+            placeholder.to_string()
+        } else {
+            value.clone()
+        };
+        let width = (ui.available_width() - 62.0).max(40.0);
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+        ui.painter().rect(
+            rect,
+            4,
+            Color32::from_rgb(75, 73, 77),
+            Stroke::new(0.6, super::DIVIDER),
+            StrokeKind::Inside,
+        );
+        ui.painter()
+            .with_clip_rect(rect.shrink2(vec2(8.0, 0.0)).intersect(ui.clip_rect()))
+            .text(
+                rect.left_center() + vec2(8.0, 0.0),
+                Align2::LEFT_CENTER,
+                &shown,
+                FontId::proportional(11.5),
+                if value.trim().is_empty() { MUTED } else { TEXT },
+            );
+        response.on_hover_text(shown);
+        if ui.button("选择…").clicked() {
+            action = Some(FolderAction::Pick);
+        }
+        if !value.trim().is_empty() && ui.button("默认").clicked() {
+            action = Some(FolderAction::Clear);
+        }
+    });
+    if action == Some(FolderAction::Clear) {
+        value.clear();
+    }
+    action
 }
 
 pub(super) fn audio(app: &mut App, ui: &mut Ui) {
@@ -89,6 +237,11 @@ pub(super) fn editing(app: &mut App, ui: &mut Ui) {
     section(ui, "显示");
     toggle(ui, "显示音高线", &mut app.show_pitch);
     toggle(ui, "显示波形", &mut app.show_waveform);
+    toggle(ui, "显示渲染进度", &mut app.show_render_progress);
+    ui.horizontal(|ui| {
+        ui.label("音高行高");
+        ui.add(Slider::new(&mut app.view.row_height, 8.0..=120.0).fixed_decimals(0));
+    });
     toggle(ui, "编排位于上方", &mut app.view.arrangement_first);
     toggle(ui, "显示曲速和拍号轨", &mut app.show_time_tracks);
     ui.add_space(10.0);

@@ -45,8 +45,21 @@ impl SynthesisSettings {
     pub fn load() -> Result<Self, String> {
         let path = Self::path()?;
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| format!("无法读取合成设置 {}：{error}", path.display())),
+            Ok(bytes) => {
+                let mut settings: Self = serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("无法读取合成设置 {}：{error}", path.display()))?;
+                // 早期手输的路径可能少了开头的斜杠，先补全再扫描。
+                for slot in [
+                    &mut settings.databases,
+                    &mut settings.sv1_databases,
+                    &mut settings.dictionaries,
+                ] {
+                    if let Some(value) = slot.as_mut() {
+                        *value = crate::platform::absolute(value);
+                    }
+                }
+                Ok(settings)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!("无法读取合成设置 {}：{error}", path.display())),
         }

@@ -1,7 +1,7 @@
 use super::ImportSummary;
 use crate::{
     midi::{MidiFile, MidiNote},
-    model::{Note, Project},
+    model::{Extra, Note, PitchCurve, Project, new_id},
 };
 use std::collections::BTreeSet;
 
@@ -19,6 +19,8 @@ pub(super) struct Lane {
     pub start: i64,
     pub end: i64,
     pub notes: Vec<Note>,
+    /// 从外部格式带进来的音高手绘线（组内坐标）。
+    pub curves: Vec<PitchCurve>,
 }
 
 struct PlannedLane<'a> {
@@ -128,11 +130,18 @@ fn partition(notes: &[MidiNote], budget: usize) -> Result<Vec<PlannedLane<'_>>, 
 
 impl PlannedLane<'_> {
     fn materialize(self) -> Lane {
+        let mut curves = Vec::new();
         let notes = self
             .notes
             .into_iter()
             .map(|note| {
-                let mut imported = Note::new(note.onset - self.start, note.duration, note.pitch);
+                let onset = note.onset - self.start;
+                if let Some(points) = &note.pitch_curve
+                    && let Some(curve) = pitch_curve_of(points, onset, note.duration)
+                {
+                    curves.push(curve);
+                }
+                let mut imported = Note::new(onset, note.duration, note.pitch);
                 if let Some(lyrics) = &note.lyrics
                     && !lyrics.trim().is_empty()
                 {
@@ -146,8 +155,42 @@ impl PlannedLane<'_> {
             start: self.start,
             end: self.end,
             notes,
+            curves,
         }
     }
+}
+
+/// 把一条外部音高线裁到音符范围内，改成组内相对的曲线。
+/// `points` 是 (相对音符起点的 blick, 绝对音高)，`onset` 是组内起点。
+fn pitch_curve_of(points: &[(i64, f64)], onset: i64, duration: i64) -> Option<PitchCurve> {
+    let mut kept: Vec<(i64, f64)> = points
+        .iter()
+        .copied()
+        .filter(|(offset, pitch)| {
+            *offset >= 0 && *offset <= duration && pitch.is_finite()
+        })
+        .map(|(offset, pitch)| (onset.saturating_add(offset), pitch))
+        .collect();
+    kept.sort_by_key(|(time, _)| *time);
+    kept.dedup_by_key(|(time, _)| *time);
+    let [(pos, base), ..] = kept.as_slice() else {
+        return None;
+    };
+    if kept.len() < 2 {
+        return None;
+    }
+    let (pos, base) = (*pos, *base);
+    let relative = kept
+        .iter()
+        .map(|(time, pitch)| (time - pos, pitch - base))
+        .collect();
+    Some(PitchCurve {
+        pos,
+        pitch: base,
+        id: new_id().to_string(),
+        points: relative,
+        extra: Extra::new(),
+    })
 }
 
 fn unique_name(base: String, names: &mut BTreeSet<String>) -> String {

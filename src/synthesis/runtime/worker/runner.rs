@@ -33,6 +33,11 @@ pub(super) fn run(
     if !alive.load(Ordering::Acquire) {
         return;
     }
+    // 标准版（R2 单元拼接）声库没有神经网络节点，走整句拼接的独立路径。
+    if crate::synthesis::r2_std::StdBank::open(&path).is_ok() {
+        super::standard::run(path, dictionaries, commands, events, alive, control);
+        return;
+    }
     let loading_checkpoint = || {
         if alive.load(Ordering::Acquire) {
             Ok(())
@@ -54,6 +59,9 @@ pub(super) fn run(
     });
     if !alive.load(Ordering::Acquire) {
         return;
+    }
+    if loaded.is_ok() {
+        crate::diagnostics::note_memory("声库加载完成");
     }
     let (inventory, voice, name, version) = match loaded {
         Ok(loaded) => loaded,
@@ -91,10 +99,29 @@ pub(super) fn run(
     let context = frontend.and_then(|lexicon| {
         loading_checkpoint()?;
         let identity = if voice.family.requires_identity() {
-            Some(
-                voice::session_identity::saved_identity(&name, voice.family.model_version())
-                    .inspect_err(|_| context_required = true)?,
-            )
+            match voice::session_identity::saved_identity(&name, voice.family.model_version()) {
+                Ok(identity) => {
+                    crate::android_entry::log(format!(
+                        "声库 {name} 使用模型上下文 identity = {identity}"
+                    ));
+                    Some(identity)
+                }
+                #[cfg(target_os = "android")]
+                Err(error) => {
+                    // 安卓拿不到原版 Windows 的会话身份：先用全零条件把声库跑起来，
+                    // 音色与原版会有差别，但至少能唱；上下文随时可以在卡片菜单里补。
+                    let _ = &mut context_required;
+                    crate::android_entry::log(format!(
+                        "声库 {name} 暂无模型上下文（{error}），本次用全零条件合成"
+                    ));
+                    Some(0)
+                }
+                #[cfg(not(target_os = "android"))]
+                Err(error) => {
+                    context_required = true;
+                    Err(error)?
+                }
+            }
         } else {
             None
         };
@@ -138,6 +165,11 @@ pub(super) fn run(
         if !state.sessions.contains_key(&owner) {
             if let Some(job) = state.cache.take_owner(owner) {
                 let _active = control.register(&job, state.reset_generation);
+                crate::diagnostics::note(&format!(
+                    "开始准备乐句：{} 个音符",
+                    job.request.input.notes.len()
+                ));
+                crate::diagnostics::note_memory("准备乐句前");
                 let result = execution::scope(job.cancellation(), || {
                     execution::checkpoint()?;
                     score::validate_voice(&job.request.input, &name, &version, &database_id)?;
@@ -154,6 +186,7 @@ pub(super) fn run(
                 if !job.is_cancelled() {
                     match result {
                         Ok(prepared) => {
+                            crate::diagnostics::note_memory("乐句准备完成");
                             match Session::new(job.clone(), prepared, state.seek_generation) {
                                 Ok(session) => {
                                     state.sessions.insert(owner, session);
@@ -195,6 +228,7 @@ fn advance<'network, 'tree>(
         return;
     };
     let _active = control.register(&session.job, state.reset_generation);
+    let started = std::time::Instant::now();
     let result = execution::scope(session.job.cancellation(), || {
         execution::checkpoint()?;
         if session.seek_generation != state.seek_generation {
@@ -234,6 +268,10 @@ fn advance<'network, 'tree>(
     });
     // Numerical cancellation can race the last kernel. A superseding plan must
     // be consumed before a chunk reaches the source for this project revision.
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    if elapsed >= 400.0 {
+        crate::diagnostics::note(&format!("渲染：本次推进耗时 {elapsed:.0} ms"));
+    }
     state.drain(commands);
     if session.job.is_cancelled() {
         return;
@@ -282,13 +320,18 @@ fn finish(
 ) {
     let rendered = result
         .map(|result| {
+            note_render(&result.audio);
+            note_stages(&result.timings);
             Arc::new(RenderedClip {
                 audio: Arc::new(result.audio),
                 visuals: Arc::new(result.visuals),
-                state: Arc::new(result.state),
+                state: result.state.map(Arc::new),
             })
         })
-        .map_err(|error| error.to_string());
+        .map_err(|error| {
+            note_failure(&error.to_string());
+            error.to_string()
+        });
     if let Completion::Failed(error) = state.cache.finish(job, rendered) {
         let _ = events.send(Event::Error {
             revision: Some(state.revision),
@@ -297,7 +340,68 @@ fn finish(
     }
 }
 
+/// 渲染统计写日志：音量太小、削顶、直流偏高、采样率不对这类「声音不对」的
+/// 问题只看日志就能分辨，不用每次都靠耳朵猜。
+fn note_render(audio: &crate::synthesis::audio::RenderedAudio) {
+    let samples = audio.samples();
+    if samples.is_empty() {
+        note(&format!("合成：0 帧（空音频），采样率 {} Hz", audio.sample_rate()));
+        return;
+    }
+    let mut peak = 0.0f32;
+    let mut sum = 0.0f64;
+    let mut clipped = 0usize;
+    let mut silent = 0usize;
+    for &sample in samples {
+        peak = peak.max(sample.abs());
+        sum += f64::from(sample);
+        if sample.abs() >= 0.999 {
+            clipped += 1;
+        }
+        if sample.abs() < 1.0e-5 {
+            silent += 1;
+        }
+    }
+    let count = samples.len() as f64;
+    let rms = (samples.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>() / count).sqrt();
+    note(&format!(
+        "合成：{:.3} 秒 · {} Hz · {} 声道 · 峰值 {:.3} · 均方根 {:.4} · 直流 {:+.5} · 削顶 {:.1}% · 静音 {:.1}%",
+        audio.duration_seconds(),
+        audio.sample_rate(),
+        audio.layout().channels(),
+        peak,
+        rms,
+        sum / count,
+        100.0 * clipped as f64 / count,
+        100.0 * silent as f64 / count,
+    ));
+}
+
+/// 阶段耗时：找出到底哪一段慢（时长/音高/音色/声码器）。
+fn note_stages(timings: &engine::StageTimings) {
+    note(&format!(
+        "阶段耗时：时长 {:.0} ms · 音高 {:.0} ms · 音色 {:.0} ms · 声码器 {:.0} ms · 视觉 {:.0} ms",
+        timings.duration_ms,
+        timings.pitch_ms,
+        timings.timbre_ms,
+        timings.vocoder_ms,
+        timings.visuals_ms,
+    ));
+}
+
+fn note_failure(error: &str) {
+    note(&format!("合成失败：{error}"));
+}
+
+fn note(message: &str) {
+    #[cfg(target_os = "android")]
+    crate::android_entry::log(message.to_owned());
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{message}");
+}
+
 fn finish_error(state: &mut WorkState<'_, '_>, events: &Events, job: &RenderJob, error: String) {
+    crate::diagnostics::note(&format!("合成失败：{error}"));
     if let Completion::Failed(error) = state.cache.finish(job, Err(error)) {
         let _ = events.send(Event::Error {
             revision: Some(state.revision),

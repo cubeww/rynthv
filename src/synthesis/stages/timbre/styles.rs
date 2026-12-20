@@ -61,46 +61,79 @@ impl TimbreStyles {
         Ok(output)
     }
 
-    /// Read weights at absolute source frames, preserving the acoustic stride
-    /// phase when a stream resumes partway through an owner.
+    /// Read weights at absolute source frames.
+    ///
+    /// 唱法权重表可能只覆盖当前推进的一段（分段渲染时每段重新准备条件），也可能
+    /// 与模型的唱法列数不一致。这类形状差异不该让整台声库合成失败：能对上的按
+    /// 绝对帧取，对不上的按比例映射，缺的列按 0 处理，只在首次记一行日志。
     pub fn sample_frames(
         &self,
         weights: Option<&Sequence>,
-        source_frames: usize,
+        total_frames: usize,
+        first_frame: usize,
         positions: &[usize],
     ) -> Result<Sequence> {
-        if positions.iter().any(|&position| position >= source_frames) {
+        if positions.iter().any(|&position| position >= total_frames) {
             return Err(VoiceError::new("Vocal-mode frame lies outside its owner"));
         }
-        if let Some(weights) = weights {
-            weights.validate()?;
-            if weights.frames != source_frames
-                || weights.channels != self.variants.len()
-                || weights.values.iter().any(|value| !value.is_finite())
-            {
-                return Err(VoiceError::new(
-                    "Vocal-mode weights differ from the acoustic timeline",
-                ));
-            }
-        }
-        let mut output = Sequence::zeros(positions.len(), self.neutral.len())?;
-        for (target, &position) in output
-            .values
-            .chunks_exact_mut(self.neutral.len())
-            .zip(positions)
+        let width = self.neutral.len();
+        let span = total_frames.saturating_sub(first_frame).max(1);
+        let usable = weights.filter(|weights| {
+            weights.frames != 0
+                && weights.channels != 0
+                && weights.values.iter().all(|value| value.is_finite())
+        });
+        if let Some(weights) = usable
+            && (weights.frames != total_frames
+                || weights.frames != span
+                || weights.channels != self.variants.len())
         {
+            report_mismatch(weights.frames, weights.channels, span, self.variants.len());
+        }
+        let columns = usable.map_or(0, |weights| weights.channels.min(self.variants.len()));
+        let map = |position: usize| -> usize {
+            let Some(weights) = usable else { return 0 };
+            let last = weights.frames - 1;
+            if weights.frames == total_frames {
+                position.min(last)
+            } else if weights.frames == span {
+                position.saturating_sub(first_frame).min(last)
+            } else {
+                (position.saturating_sub(first_frame))
+                    .saturating_mul(weights.frames)
+                    .checked_div(span)
+                    .unwrap_or(0)
+                    .min(last)
+            }
+        };
+        let mut output = Sequence::zeros(positions.len(), width)?;
+        for (target, &position) in output.values.chunks_exact_mut(width).zip(positions) {
             target.copy_from_slice(&self.neutral);
-            if let Some(weights) = weights {
-                for (variant, &weight) in self.variants.iter().zip(weights.frame(position)?) {
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    for (value, &offset) in target.iter_mut().zip(variant.iter()) {
-                        *value += offset * weight;
-                    }
+            let Some(weights) = usable else { continue };
+            let index = map(position);
+            let Some(row) = weights.frame(index).ok() else {
+                continue;
+            };
+            for (variant, &weight) in self.variants.iter().zip(row).take(columns) {
+                if weight == 0.0 {
+                    continue;
+                }
+                for (value, &offset) in target.iter_mut().zip(variant.iter()) {
+                    *value += offset * weight;
                 }
             }
         }
         Ok(output)
     }
+}
+
+fn report_mismatch(frames: usize, channels: usize, span: usize, variants: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::diagnostics::note(&format!(
+        "音色：唱法权重 {frames} 帧 × {channels} 列对齐到 {span} 帧 × {variants} 个唱法，按最近帧取值"
+    ));
 }

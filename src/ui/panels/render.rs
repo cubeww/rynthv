@@ -31,6 +31,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     padded(ui, |ui| {
         ui.weak("目标文件夹");
         let mut directory = string(&config, "destination");
+        #[cfg(target_os = "android")]
+        if directory.trim().is_empty() {
+            directory = crate::platform::default_export_directory()
+                .display()
+                .to_string();
+        }
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 34.0).max(20.0);
             ui.add_sized(
@@ -41,7 +47,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
                     .background_color(BORDER),
             );
             if folder_button(ui).clicked() {
-                let mut picker = rfd::FileDialog::new().set_title("选择导出文件夹");
+                let mut picker = crate::platform::dialog::FileDialog::new().set_title("选择导出文件夹");
                 if !directory.is_empty() {
                     picker = picker.set_directory(&directory);
                 }
@@ -177,6 +183,37 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     section(ui, "合成状态", |ui| {
         super::super::synthesis::render_status(app, ui)
     });
+    skipped_lyrics_section(ui);
+}
+
+/// 上次合成里因为读不出发音被跳过的歌词：只列这类音符，方便直接改词或补读音。
+fn skipped_lyrics_section(ui: &mut Ui) {
+    let rows = crate::synthesis::score::owner::skipped_lyrics();
+    if rows.is_empty() {
+        return;
+    }
+    let notes: usize = rows.iter().map(|(_, count)| *count).sum();
+    section(
+        ui,
+        &format!("无法发音被跳过（{} 个音符）", notes),
+        |ui| {
+            let mut shown = 0_usize;
+            for (lyrics, count) in &rows {
+                if shown >= 60 {
+                    ui.weak(format!("还有 {} 个不同的歌词…", rows.len() - shown));
+                    break;
+                }
+                shown += 1;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("「{lyrics}」"));
+                    if *count > 1 {
+                        ui.weak(format!("×{count}"));
+                    }
+                });
+            }
+            ui.weak("这些音符没有读音，合成时按静音跳过；补上词典读音或写音素后即可发声。");
+        },
+    );
 }
 
 fn start_export(app: &mut App) {
@@ -194,15 +231,15 @@ fn start_export(app: &mut App) {
         .map(|(path, _)| path.display().to_string())
         .collect();
     if !existing.is_empty()
-        && rfd::MessageDialog::new()
+        && crate::platform::dialog::MessageDialog::new()
             .set_title("覆盖音频文件")
             .set_description(format!(
                 "以下文件已存在，是否覆盖？\n{}",
                 existing.join("\n")
             ))
-            .set_buttons(rfd::MessageButtons::YesNo)
+            .set_buttons(crate::platform::dialog::MessageButtons::YesNo)
             .show()
-            != rfd::MessageDialogResult::Yes
+            != crate::platform::dialog::MessageDialogResult::Yes
     {
         return;
     }

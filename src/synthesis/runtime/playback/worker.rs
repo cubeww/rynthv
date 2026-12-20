@@ -19,9 +19,24 @@ pub(super) fn run(
 ) {
     let mut player = None;
     let mut command_error = None;
+    // 流被系统掐掉后自动重建的节流，避免每 10ms 重试一次把 CPU 烧掉。
+    let mut last_recovery: Option<std::time::Instant> = None;
+    let mut recovery_attempts = 0u32;
     loop {
         match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Command::RestartDevice) => {
+                player = None;
+                command_error = None;
+                last_recovery = None;
+                recovery_attempts = 0;
+                if let Ok(mut status) = published.lock() {
+                    status.error = None;
+                    status.audition_error = None;
+                    status.serial = pending.load(Ordering::Acquire);
+                }
+                repaint.request_repaint();
+            }
             Ok(Command::Audition) => {
                 let result = ensure_player(&mut player, &piano, &looping)
                     .and_then(|player| player.start_output().map_err(|error| error.to_string()));
@@ -63,10 +78,36 @@ pub(super) fn run(
             status.position_seconds = player.as_ref().and_then(Player::position_seconds);
             if let Some(error) = player.as_ref().and_then(Player::error) {
                 let error = error.to_string();
+                let recoverable = player.as_ref().is_some_and(Player::recoverable);
                 if status.error.as_ref() != Some(&error) {
-                    status.error = Some(error);
+                    status.error = Some(error.clone());
                     repaint.request_repaint();
                 }
+                // 设备被抢走/换路由后自动重建一次流；退避 1.2s，连续失败就放着等用户点重连。
+                let due = last_recovery
+                    .is_none_or(|last| last.elapsed() >= Duration::from_millis(1200));
+                if recoverable && due && recovery_attempts < 6 {
+                    last_recovery = Some(std::time::Instant::now());
+                    recovery_attempts += 1;
+                    let note = match player.as_mut().map(Player::recover) {
+                        Some(Ok(())) => {
+                            recovery_attempts = 0;
+                            status.error = None;
+                            "音频设备已重新连接"
+                        }
+                        Some(Err(error)) => {
+                            status.error = Some(error.to_string());
+                            "音频重连失败"
+                        }
+                        None => "音频重连失败：播放器未初始化",
+                    };
+                    #[cfg(target_os = "android")]
+                    crate::android_entry::log(format!("{note}（第 {recovery_attempts} 次）"));
+                    repaint.request_repaint();
+                }
+            } else {
+                recovery_attempts = 0;
+                last_recovery = None;
             }
         }
     }

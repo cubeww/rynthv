@@ -21,7 +21,9 @@ use std::sync::Arc;
 pub struct RenderedClip {
     pub audio: Arc<RenderedAudio>,
     pub visuals: Arc<RenderVisuals>,
-    pub state: Arc<OwnerSynthesis>,
+    /// 神经阶段的可复用中间结果。标准版（单元拼接）没有这些阶段，
+    /// 整句渲染完就不再需要声学上下文，因此这里是可选的。
+    pub state: Option<Arc<OwnerSynthesis>>,
 }
 
 impl RenderedClip {
@@ -30,7 +32,11 @@ impl RenderedClip {
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of_val(self.audio.samples())
             .saturating_add(self.visuals.memory_bytes())
-            .saturating_add(self.state.memory_bytes())
+            .saturating_add(
+                self.state
+                    .as_deref()
+                    .map_or(0, |state| state.memory_bytes()),
+            )
     }
 }
 

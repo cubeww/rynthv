@@ -39,6 +39,15 @@ pub fn render_status(app: &mut App, ui: &mut Ui) {
             Color32::from_rgb(218, 142, 126),
             format!("播放设备：{error}"),
         );
+        if ui.button("重连音频设备").clicked() {
+            app.synthesis.restart_audio();
+        }
+        ui.weak("换耳机、来电后没声音时点这里；声音已合成好，重连后直接从当前位置播。");
+    } else if ui
+        .add_enabled(true, Button::new("重连音频设备"))
+        .clicked()
+    {
+        app.synthesis.restart_audio();
     }
     ui.add_space(10.0);
     if let Some(duration) = app.synthesis.audio_duration() {

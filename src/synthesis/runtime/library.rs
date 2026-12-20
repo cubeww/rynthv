@@ -26,8 +26,47 @@ struct LibraryScan {
 fn scan_roots(settings: &SynthesisSettings) -> LibraryScan {
     let mut catalog = VoiceCatalog::default();
     let mut errors = Vec::new();
-    for (label, root) in settings.database_roots() {
-        match VoiceCatalog::scan(root) {
+    let roots: Vec<_> = settings.database_roots().collect();
+    #[cfg(target_os = "android")]
+    crate::android_entry::log(format!(
+        "声库扫描开始：{}",
+        roots
+            .iter()
+            .map(|(label, root)| format!("{label}={}", root.display()))
+            .collect::<Vec<_>>()
+            .join("，")
+    ));
+    // 时长模型：确保目录存在并在日志里报识别结果，方便用户核对文件放没放对。
+    #[cfg(target_os = "android")]
+    {
+        let created = crate::synthesis::duration_models::ensure();
+        let usable = crate::synthesis::voice::duration_inventory();
+        crate::android_entry::log(format!(
+            "时长模型目录{}：{}",
+            if created { "（已建立）" } else { "" },
+            usable
+                .iter()
+                .map(|(path, count)| format!("{}={} 个可用", path.display(), count))
+                .collect::<Vec<_>>()
+                .join("，")
+        ));
+    }
+    for (label, root) in roots {
+        let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            VoiceCatalog::scan(root)
+        }));
+        let scanned = match scanned {
+            Ok(result) => result,
+            Err(payload) => {
+                let text = crate::synthesis::voice::panic_message(&payload);
+                errors.push(format!(
+                    "声库目录 {} 扫描崩溃：{text}",
+                    root.display()
+                ));
+                continue;
+            }
+        };
+        match scanned {
             Ok(found) => {
                 catalog.entries.extend(found.entries);
                 catalog.warnings.extend(
@@ -156,7 +195,22 @@ impl VoiceLibrary {
             .spawn(move || {
                 let _wake = WakeOnExit(repaint);
                 let sender = tx;
-                let result = scan_roots(&settings);
+                // 扫描线程 panic 时不能一声不响地断掉通道，那样界面只会显示
+                // 「线程意外终止」，连是哪个库出的问题都看不到。
+                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    scan_roots(&settings)
+                })) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let text = crate::synthesis::voice::panic_message(&payload);
+                        #[cfg(target_os = "android")]
+                        crate::android_entry::log(format!("声库扫描 panic：{text}"));
+                        LibraryScan {
+                            catalog: VoiceCatalog::default(),
+                            error: Some(format!("声库扫描出错：{text}")),
+                        }
+                    }
+                };
                 let _ = sender.send(result);
             }) {
             Ok(_) => self.scan = Some(rx),
@@ -186,26 +240,31 @@ impl VoiceLibrary {
 }
 
 impl Runtime {
-    pub fn dictionaries(&self) -> Option<&Path> {
-        self.library.settings.dictionaries.as_deref()
+    pub fn dictionaries(&self) -> Option<PathBuf> {
+        if let Some(configured) = self.library.settings.dictionaries.as_deref()
+            && let Some(found) = crate::bundled::resolve_dictionary_directory(configured)
+        {
+            return Some(found);
+        }
+        crate::bundled::ensure_dictionaries()
     }
     pub fn set_databases(&mut self, path: PathBuf) {
         let mut settings = self.library.settings.clone();
-        settings.databases = Some(path);
+        settings.databases = Some(crate::platform::absolute(&path));
         if self.library.update(settings) {
             self.rescan_voices();
         }
     }
     pub fn set_sv1_databases(&mut self, path: PathBuf) {
         let mut settings = self.library.settings.clone();
-        settings.sv1_databases = Some(path);
+        settings.sv1_databases = Some(crate::platform::absolute(&path));
         if self.library.update(settings) {
             self.rescan_voices();
         }
     }
     pub fn set_dictionaries(&mut self, path: PathBuf) {
         let mut settings = self.library.settings.clone();
-        settings.dictionaries = Some(path);
+        settings.dictionaries = Some(crate::platform::absolute(&path));
         if self.library.update(settings) {
             self.clear_voices();
         }

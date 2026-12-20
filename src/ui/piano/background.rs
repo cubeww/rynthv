@@ -37,4 +37,19 @@ pub fn draw(app: &App, ui: &Ui, canvas: Rect) {
             Stroke::new(0.5, Color32::from_rgb(43, 42, 45)),
         );
     }
+    drop(painter);
+    // 歌手立绘：靠右、等比、半透明，网格和音符盖在上面。
+    if app.preferences.show_singer_art {
+        // 尺寸倍数来自设置（0.4 ~ 1.5）；默认 0.97 高度。
+        let scale = app.preferences.portrait_scale.clamp(0.3, 1.6);
+        let height = canvas.height() * 0.97 * scale;
+        let width = (height * 0.8).min(canvas.width() * 0.62 * scale.max(0.8));
+        if width > 24.0 {
+            let rect = Rect::from_min_max(
+                pos2(canvas.right() - width - 6.0, canvas.bottom() - height),
+                pos2(canvas.right() - 6.0, canvas.bottom()),
+            );
+            crate::ui::voice_library::paint_singer_watermark(app, ui, rect);
+        }
+    }
 }

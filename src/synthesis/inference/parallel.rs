@@ -3,7 +3,9 @@
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::OnceLock;
 
-const MAX_THREADS: usize = 8;
+// 手机 SoC（如麒麟 985）是 4 大核 + 4 小核：开 8 个线程会有一半任务落到
+// 小核上，反而拖慢整块推进，同时把内存峰值抬上去。上限压到 4。
+const MAX_THREADS: usize = 4;
 
 static POOL: OnceLock<Result<ThreadPool, String>> = OnceLock::new();
 

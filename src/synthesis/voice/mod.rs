@@ -9,13 +9,17 @@ mod config;
 mod duration_frontend;
 pub(crate) mod embedded;
 mod family;
+pub(super) mod flat;
 mod format;
 mod inventory;
 mod nofs;
 mod phones;
 mod preparation;
 mod prepared;
+pub(crate) mod r3_config;
+pub(super) mod standard;
 pub mod session_identity;
+pub(crate) mod shared_duration;
 mod stream;
 mod tensor;
 mod tree;
@@ -28,8 +32,20 @@ pub use phones::{PHONE_SET_TYPE_ID, PhoneLookup, PhoneSet, ResolvedPhone, resolv
 pub use preparation::{PreparationSummary, PreparedVoice};
 pub use prepared::{PreparedModule, PreparedNode, PreparedTree, PreparedTreeSummary};
 pub use tensor::{TensorLayout, TensorStorage};
+pub use shared_duration::{FileReport, inventory as duration_inventory, report as duration_report};
 
 use std::{fmt, ops::Range};
+
+/// 把 panic payload 变成一行可读文字（安全地解开 &str / String 两种形态）。
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "未知 panic".into()
+}
 
 #[derive(Clone, Debug)]
 pub struct VoiceError(String);
@@ -82,6 +98,11 @@ fn product(a: usize, b: usize) -> Result<usize> {
 fn sum(a: usize, b: usize) -> Result<usize> {
     a.checked_add(b)
         .ok_or_else(|| VoiceError::new("DNNI size addition overflow"))
+}
+
+pub(crate) fn content_hash_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(bytes)[..16])
 }
 
 fn hex(bytes: &[u8]) -> String {

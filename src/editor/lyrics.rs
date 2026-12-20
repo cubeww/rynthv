@@ -3,6 +3,7 @@ use crate::model::EntityId;
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Clone)]
 pub struct LyricSelection {
     group: String,
     notes: Vec<EntityId>,
@@ -11,6 +12,15 @@ pub struct LyricSelection {
 impl LyricSelection {
     pub fn len(&self) -> usize {
         self.notes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+
+    /// 按时间顺序排列的音符 id。
+    pub fn ids(&self) -> &[EntityId] {
+        &self.notes
     }
 }
 
@@ -74,6 +84,79 @@ impl Editor {
                     note.attributes.remove("phonemes");
                     changed += 1;
                 }
+            }
+        }
+        self.finish();
+        changed
+    }
+}
+
+impl Editor {
+    /// 当前音轨里所有能填词的音符（跳过静音音符）。
+    pub fn lyric_whole_track(&self) -> Option<(LyricSelection, String)> {
+        let reference = self.active_ref()?;
+        let mut notes: Vec<_> = self
+            .notes()
+            .iter()
+            .filter(|n| !n.muted() && reference.note_range(n).is_some())
+            .collect();
+        if notes.is_empty() {
+            return None;
+        }
+        notes.sort_by_key(|n| (n.onset, n.id));
+        let text = notes
+            .iter()
+            .map(|n| n.lyrics.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some((
+            LyricSelection {
+                group: reference.group_id.clone(),
+                notes: notes.iter().map(|n| n.id).collect(),
+            },
+            text,
+        ))
+    }
+
+    /// 逐个音符的当前歌词，顺序与 `selection.ids()` 一致。
+    pub fn lyrics_of(&self, selection: &LyricSelection) -> Vec<String> {
+        let Some(group) = self.project.group(&selection.group) else {
+            return vec![String::new(); selection.notes.len()];
+        };
+        selection
+            .notes
+            .iter()
+            .map(|id| {
+                group
+                    .notes
+                    .iter()
+                    .find(|note| note.id == *id)
+                    .map(|note| note.lyrics.clone())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// 批量写歌词：一次撤销步，只写变化过的音符。
+    pub fn set_lyrics(&mut self, selection: &LyricSelection, lyrics: &[String]) -> usize {
+        if lyrics.is_empty() {
+            return 0;
+        }
+        self.begin("修改歌词");
+        let mut changed = 0;
+        if let Some(group) = self.project.group_mut(&selection.group) {
+            for (id, lyric) in selection.notes.iter().zip(lyrics) {
+                let Some(note) = group.notes.iter_mut().find(|note| note.id == *id) else {
+                    continue;
+                };
+                let lyric = lyric.trim();
+                if note.lyrics == lyric {
+                    continue;
+                }
+                note.lyrics = lyric.to_owned();
+                note.phonemes.clear();
+                note.attributes.remove("phonemes");
+                changed += 1;
             }
         }
         self.finish();

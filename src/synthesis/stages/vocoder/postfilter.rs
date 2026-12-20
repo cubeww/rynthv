@@ -4,6 +4,7 @@
 //! queues align their output before the conditioned network. Its persistent
 //! model runtime returns only stable newly available subband frames.
 
+mod compatible_noise;
 mod condition;
 mod noise;
 
@@ -95,6 +96,15 @@ impl Postfilter {
             output_frames: 0,
             finished: false,
         })
+    }
+
+    /// SV2：切到逐帧种子噪声，种子由上层按声学帧喂进来。
+    pub fn set_streamed_frame_noise(&mut self) {
+        self.noise.set_streamed(self.frame_samples / BANDS);
+    }
+
+    pub fn append_frame_noise_seeds(&mut self, seeds: &[u64]) -> Result<()> {
+        self.noise.append_frame_seeds(seeds)
     }
 
     /// Reset this state together with the `ModelRuntime` used to execute it.
@@ -197,7 +207,7 @@ impl Postfilter {
                 checkpoint()?;
             }
             let mut noise = [0.0; BANDS];
-            self.noise.fill(&mut noise);
+            self.noise.fill(&mut noise)?;
             self.input_queue.extend(band_frame);
             self.input_queue.extend(noise);
             if self.gate_noise {

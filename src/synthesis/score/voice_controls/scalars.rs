@@ -99,8 +99,10 @@ impl PreparedVoiceControls {
             let gender = gender[i];
             let value = VoiceControl {
                 tension: -tension.clamp(-1.0, 1.0) as f32,
+                // 张力只通过 LF 形状（谱倾斜）起作用，不再并入主增益：
+                // 之前这里有 -6 dB/单位 的衰减，导致正张力（更紧）反而更小声。
                 primary_gain: (voicing[i].max(0.0)
-                    * 10.0_f64.powf((loudness - 6.0 * tension - 5.5 * breathiness.max(0.0)) / 20.0))
+                    * 10.0_f64.powf((loudness - 5.5 * breathiness.max(0.0)) / 20.0))
                     as f32,
                 secondary_gain: 10.0_f64.powf((loudness + 7.5 * breathiness) / 20.0) as f32,
                 formant_ratio: (-0.5 * gender).exp() as f32,
@@ -151,7 +153,21 @@ impl PreparedVoiceControls {
             if sampled.len() != frames {
                 return Err(VoiceError::new("参数曲线的帧数与音频时间线不一致。"));
             }
-            values.extend(sampled.into_iter().map(f64::from));
+            // 张力的曲线只代表曲线自身，面板上的标量要叠加上去：否则工程里只要
+            // 有一条（哪怕是全 0 的）张力曲线，滑块就完全失效，听不出任何变化。
+            let offset = if parameter == Parameter::Tension {
+                baseline
+            } else {
+                0.0
+            };
+            values.extend(sampled.into_iter().map(|value| {
+                let value = f64::from(value) + offset;
+                if parameter == Parameter::Tension {
+                    value.clamp(-1.0, 1.0)
+                } else {
+                    value
+                }
+            }));
         } else {
             let default = if parameter == Parameter::Voicing {
                 1.0

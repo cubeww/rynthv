@@ -1,6 +1,9 @@
+mod audio_notes;
+mod import_tracks;
 mod instrumental;
 mod midi;
 mod voice;
+mod voice_package;
 pub use midi::{MidiImport, MidiImportMode, MidiImportPhase};
 
 use crate::{
@@ -32,12 +35,25 @@ pub struct App {
     pub settings: bool,
     pub voice_manager: bool,
     pub about: bool,
+    /// 乐谱制作（对齐网格 / 智能量化 / 清除短静音）对话框。
+    pub quantize_dialog: Option<ui::quantize::QuantizeDialog>,
+    /// 伴奏曲速检测对话框。
+    pub tempo_dialog: Option<ui::tempo_detect::TempoDialog>,
+    /// 从音频提取音符（GAME 模型）对话框。
+    pub audio_notes_dialog: Option<ui::audio_notes::AudioNotesDialog>,
+    /// 装饰所选音符对话框。
+    pub ornament_dialog: Option<ui::ornament::OrnamentDialog>,
+    /// 导出音频（WAV）对话框。
+    pub export_dialog: Option<ui::export_dialog::ExportDialog>,
+    /// 首次启动向导。
+    pub guide: Option<ui::guide::Guide>,
     pub piano_tool: ui::piano::Tool,
     pub piano_anchor: ui::piano::AnchorSelection,
     pub parameter_lane: ui::lanes::ParameterSelection,
     pub phoneme_editing: ui::phonemes::PhonemeEditing,
     pub show_pitch: bool,
     pub show_waveform: bool,
+    pub show_render_progress: bool,
     pub show_retakes: bool,
     pub show_time_tracks: bool,
     pub piano_collapsed: bool,
@@ -47,15 +63,28 @@ pub struct App {
     pub group_gesture: Option<ui::group_edit::GroupGesture>,
     pub audio_drag: Option<ui::instrumental::AudioDrag>,
     pub audio_import: Option<instrumental::AudioImport>,
+    /// 一次选了多个音频时，排队等前一条解码完再继续。
+    pub audio_queue: Vec<PathBuf>,
+    /// 正在等系统文件选择器返回一个待打开的工程。
+    pub open_pending: bool,
+    /// 内置文件浏览器（打开 / 另存为 / 导出）。
+    pub browser: Option<ui::file_browser::FileBrowser>,
     pub midi_import: Option<MidiImport>,
     pub rename: Option<ui::rename::Rename>,
     pub time_edit: Option<ui::time_edit::TimeEdit>,
     pub bpm_edit: Option<ui::tempo_input::BpmEdit>,
     pub lyric: Option<ui::piano::LyricEdit>,
+    pub lyric_studio: Option<ui::lyric_studio::LyricStudio>,
     pub fill_lyrics: Option<ui::fill_lyrics::FillLyrics>,
+    /// 正在安装的声库包（后台线程）。
+    pub voice_install: Option<voice_package::VoiceInstall>,
+    /// 编排区点了标尺后，钢琴窗要跳到的小节起点（blicks）。
+    pub piano_focus: Option<i64>,
     pub pending: Option<FileAction>,
     pub allow_close: bool,
     pub status: String,
+    /// 上一次已对齐唱法的 (声库, 版本, 唱法清单)。切换歌声后用它判断要不要清一次。
+    pub style_sync: Option<(String, u32, Vec<String>)>,
     settings_path: Option<PathBuf>,
     last_layout: String,
     last_preferences: String,
@@ -89,7 +118,7 @@ impl App {
                 Err(e) => error = Some(format!("无法读取工作区：{e}")),
             }
         }
-        let preferences = match settings_path
+        let mut preferences = match settings_path
             .as_ref()
             .map(|path| ui::settings::Preferences::load(&path.with_file_name("preferences.json")))
             .transpose()
@@ -100,7 +129,14 @@ impl App {
                 ui::settings::Preferences::default()
             }
         };
+        #[cfg(target_os = "android")]
+        if !preferences.scale_tuned {
+            // 手机屏幕小，1.0 会让标题栏和工具列明显偏大；只迁移一次，之后听用户的。
+            preferences.zoom = 0.8;
+            preferences.scale_tuned = true;
+        }
         preferences.apply(&cc.egui_ctx);
+        let mut guide = (!preferences.guide_done).then(ui::guide::Guide::default);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
         let last_preferences =
@@ -115,12 +151,19 @@ impl App {
             settings: false,
             voice_manager: false,
             about: false,
+            quantize_dialog: None,
+            tempo_dialog: None,
+            audio_notes_dialog: None,
+            ornament_dialog: None,
+            export_dialog: None,
+            guide: guide.take(),
             piano_tool: ui::piano::Tool::NoteSelect,
             piano_anchor: ui::piano::AnchorSelection::default(),
             parameter_lane: ui::lanes::ParameterSelection::default(),
             phoneme_editing: ui::phonemes::PhonemeEditing::default(),
             show_pitch: true,
             show_waveform: true,
+            show_render_progress: true,
             show_retakes: true,
             show_time_tracks: true,
             piano_collapsed: false,
@@ -130,15 +173,22 @@ impl App {
             group_gesture: None,
             audio_drag: None,
             audio_import: None,
+            audio_queue: Vec::new(),
+            open_pending: false,
+            browser: None,
             midi_import: None,
             rename: None,
             time_edit: None,
             bpm_edit: None,
             lyric: None,
+            lyric_studio: None,
             fill_lyrics: None,
+            voice_install: None,
+            piano_focus: None,
             pending: None,
             allow_close: false,
             status: String::new(),
+            style_sync: None,
             settings_path,
             last_layout: String::new(),
             last_preferences,
@@ -153,11 +203,26 @@ impl App {
         ui::phonemes::phoneme_deactivate(self);
         ui::piano::cancel_audition(self);
         self.midi_import = None;
-        match storage::load(&path) {
+        let kind = crate::formats::Kind::of(&path);
+        let result = match kind {
+            Some(crate::formats::Kind::Svp) => storage::load(&path),
+            Some(_) => crate::formats::load_notes(&path).and_then(|file| {
+                let indices: Vec<usize> = (0..file.tracks.len()).collect();
+                crate::editor::Editor::from_midi(&file, &indices)
+                    .map(|(editor, _)| editor.project)
+            }),
+            None => Err(format!("不支持的文件类型：{}", path.display())),
+        };
+        match result {
             Ok(project) => {
+                let native = matches!(kind, Some(crate::formats::Kind::Svp));
                 self.editor = Editor::new(project);
                 self.synthesis.reset_project();
-                self.path = Some(path);
+                // 外部格式是"导入"，之后保存成 svp，别把原文件覆盖了。
+                self.path = if native { Some(path) } else { None };
+                if !native {
+                    self.status = "已导入外部工程，保存时会存成 .svp".into();
+                }
                 self.gesture = None;
                 self.piano_anchor = ui::piano::AnchorSelection::default();
                 self.parameter_lane = ui::lanes::ParameterSelection::default();
@@ -197,39 +262,107 @@ impl App {
         ui::tempo_input::finish(self);
         self.commit_lyric();
         self.editor.finish();
-        let path = if save_as || self.path.is_none() {
-            let name = self
-                .path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("未命名.svp");
-            rfd::FileDialog::new()
-                .add_filter("Synthesizer V 工程", &["svp"])
-                .set_file_name(name)
-                .save_file()
-        } else {
-            self.path.clone()
-        };
-        let Some(mut path) = path else {
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("未命名.svp")
+            .to_string();
+        if save_as || self.path.is_none() {
+            #[cfg(target_os = "android")]
+            {
+                crate::android_entry::log("另存为：显示内置文件浏览器");
+                self.browser = Some(ui::file_browser::FileBrowser::save(&name, "svp"));
+                return false;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let Some(path) = pick_save_path(&name) else {
+                    return false;
+                };
+                name = path.to_string_lossy().to_string();
+                return self.save_to(path).is_ok();
+            }
+        }
+        let Some(mut path) = self.path.clone() else {
             return false;
         };
         if path.extension().is_none() {
             path.set_extension("svp");
         }
-        match storage::save(&path, &self.editor.project) {
-            Ok(()) => {
+        self.save_to(path).is_ok()
+    }
+    /// 真正落盘：按扩展名分发到工程（svp）或外部歌词格式（ust/ustx/vsqx/mid）。
+    pub fn save_to(&mut self, path: PathBuf) -> Result<(), String> {
+        match crate::formats::Kind::of(&path) {
+            Some(crate::formats::Kind::Svp) => {
+                storage::save(&path, &self.editor.project)?;
                 self.editor.mark_saved();
-                self.path = Some(path);
-                self.status = "工程已保存".into();
-                true
+                self.path = Some(path.clone());
+                self.status = format!("工程已保存：{}", file_label(&path));
+                Ok(())
             }
-            Err(e) => {
-                self.error = Some(e);
-                false
+            Some(kind) => {
+                crate::formats::export(&self.editor.project, &path)?;
+                self.status = format!("已导出 {}：{}", kind.label(), file_label(&path));
+                Ok(())
+            }
+            None => Err(format!("不支持的文件扩展名：{}", path.display())),
+        }
+    }
+    /// 导出为外部歌词格式（UST / USTX / VSQX / MIDI）。
+    pub fn export_as(&mut self, kind: crate::formats::Kind) {
+        self.commit_lyric();
+        self.editor.finish();
+        let stem = self
+            .path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .and_then(|name| name.to_str())
+            .unwrap_or("未命名")
+            .to_string();
+        let name = format!("{stem}.{}", kind.extension());
+        #[cfg(target_os = "android")]
+        {
+            crate::android_entry::log(format!("导出 {}：显示内置文件浏览器", kind.label()));
+            self.browser = Some(ui::file_browser::FileBrowser::save(&name, kind.extension()));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(path) = pick_export_path(&name, kind) else {
+                return;
+            };
+            match crate::formats::export(&self.editor.project, &path) {
+                Ok(()) => self.status = format!("已导出：{}", path.display()),
+                Err(error) => self.error = Some(error),
             }
         }
     }
+
+    /// 内置目录浏览器选完目录后落到设置里。
+    pub fn apply_folder(&mut self, folder: ui::file_browser::Folder, path: PathBuf) {
+        use ui::file_browser::Folder;
+        #[cfg(target_os = "android")]
+        crate::android_entry::log(format!("资源目录：{} → {}", folder_name(folder), path.display()));
+        let path = crate::platform::absolute(&path);
+        match folder {
+            Folder::Databases => self.synthesis.set_databases(path.clone()),
+            Folder::Sv1Databases => self.synthesis.set_sv1_databases(path.clone()),
+            Folder::Dictionaries => self.synthesis.set_dictionaries(path.clone()),
+            Folder::GameModel => {
+                if let Err(error) = crate::game::store_model_dir(&path) {
+                    self.error = Some(error);
+                } else if let Some(dialog) = self.audio_notes_dialog.as_mut() {
+                    dialog.refresh_model();
+                }
+            }
+            Folder::Project => self.preferences.project_dir = path.display().to_string(),
+            Folder::Export => self.preferences.export_dir = path.display().to_string(),
+        }
+        self.status = format!("{}：{}", folder_name(folder), path.display());
+    }
+
     pub fn request_file(&mut self, action: FileAction, ctx: &Context) {
         ui::phonemes::phoneme_deactivate(self);
         ui::piano::cancel_audition(self);
@@ -254,6 +387,7 @@ impl App {
         self.group_gesture = None;
         self.audio_drag = None;
         self.audio_import = None;
+        self.audio_queue.clear();
         self.synthesis.instrumentals.finish_import();
         self.view_pan.cancel(ctx);
         self.rename = None;
@@ -268,11 +402,19 @@ impl App {
                 self.path = None;
             }
             FileAction::Open => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Synthesizer V 工程", &["svp"])
-                    .pick_file()
+                #[cfg(target_os = "android")]
                 {
-                    self.open_path(path);
+                    let _ = ctx;
+                    crate::android_entry::log("打开：显示内置文件浏览器");
+                    self.browser = Some(ui::file_browser::FileBrowser::open());
+                    self.status = "选择要打开的工程（svp/ust/ustx/vsqx/mid）".into();
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let _ = ctx;
+                    if let Some(path) = pick_open_path() {
+                        self.open_path(path);
+                    }
                 }
             }
             FileAction::ImportMidi => self.begin_midi_import(MidiImportMode::NewProject, ctx),
@@ -284,6 +426,11 @@ impl App {
         }
     }
     pub fn edit_lyric(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            ui::lyric_studio::open(self);
+            return;
+        }
         if let Some(note) = self
             .editor
             .notes()
@@ -363,10 +510,10 @@ impl App {
         }
         if self.about {
             Modal::new(Id::new("about")).show(ctx, |ui| {
-                ui.heading(format!("RynthV {}", env!("CARGO_PKG_VERSION")));
-                ui.label("Rust + egui 歌声合成引擎");
+                ui.heading(format!("Rynthv Tracy {}", env!("CARGO_PKG_VERSION")));
+                ui.label("Rust + egui 歌声合成引擎（Android 移植版）");
                 ui.label("多音轨编辑、歌词与音高调整、MIDI 导入和 WAV 导出。");
-                ui.label("支持 Windows 和 Linux。");
+                ui.label("支持 Android 8.0 – 17（API 26 – 37）。");
                 if ui.button("关闭").clicked() {
                     self.about = false;
                 }
@@ -383,8 +530,21 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         ui::piano::begin_keyboard_frame(self, &ctx);
         self.synthesis.poll();
-        self.poll_audio_import();
+        self.sync_voice_styles();
+        self.poll_voice_install(&ctx);
+        self.poll_audio_import(&ctx);
         self.poll_midi_import();
+        #[cfg(target_os = "android")]
+        if self.open_pending {
+            ctx.request_repaint();
+            if let Some(result) = crate::platform::permission::take_picked_file() {
+                self.open_pending = false;
+                match result {
+                    Ok(path) => self.open_path(PathBuf::from(path)),
+                    Err(error) => self.error = Some(error),
+                }
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request_file(FileAction::Close, &ctx);
@@ -397,7 +557,9 @@ impl eframe::App for App {
         );
         let transport_position = self.editor.transport.position;
         if self.editor.transport.playing {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // 直接要下一帧，由 vsync 定速；用 16ms 定时器会在每帧渲染时间上
+            // 再叠加一次等待，实际掉到三四十帧，滚动就一顿一顿。
+            ctx.request_repaint();
         }
         if self.pending.is_none()
             && self.error.is_none()
@@ -415,7 +577,7 @@ impl eframe::App for App {
             ui::chrome::shortcuts(self, &ctx);
         }
         let title = format!(
-            "RynthV - {}{}",
+            "Rynthv Tracy - {}{}",
             self.path
                 .as_ref()
                 .and_then(|p| p.file_stem())
@@ -426,13 +588,29 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(ViewportCommand::Title(title));
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, ui::theme::BACKGROUND);
+        // 竖屏时菜单栏和走带条都比屏幕宽，套一层横向滚动，别把两端的按钮裁掉。
+        let portrait = rect.width() < rect.height() * 1.05;
         let menu = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 27.0));
-        ui::chrome::menus(self, &mut ui::child(ui, menu, "menu"));
+        let mut menu_ui = ui::child(ui, menu, "menu");
+        if portrait {
+            ScrollArea::horizontal()
+                .id_salt("menu-scroll")
+                .show(&mut menu_ui, |menu_ui| ui::chrome::menus(self, menu_ui));
+        } else {
+            ui::chrome::menus(self, &mut menu_ui);
+        }
         let transport = Rect::from_min_max(
             pos2(rect.left(), menu.bottom()),
             pos2(rect.right(), menu.bottom() + 44.0),
         );
-        ui::transport::show(self, &mut ui::child(ui, transport, "transport"));
+        let mut transport_ui = ui::child(ui, transport, "transport");
+        if portrait {
+            ScrollArea::horizontal()
+                .id_salt("transport-scroll")
+                .show(&mut transport_ui, |transport_ui| ui::transport::show(self, transport_ui));
+        } else {
+            ui::transport::show(self, &mut transport_ui);
+        }
         let status_height = if self.preferences.show_status_bar {
             23.0
         } else {
@@ -453,7 +631,9 @@ impl eframe::App for App {
         if self.preferences.show_status_bar {
             let mut status_ui = ui::child(ui, status.shrink2(vec2(8.0, 1.0)), "status");
             status_ui.horizontal(|ui| {
-                let hint = if self.status.is_empty() && self.piano_tool == ui::piano::Tool::PitchAnchor {
+                let hint = if self.status.is_empty() && self.piano_tool.is_pan() {
+                    "滑动模式：拖动即平移钢琴窗 · Alt+1 回到编辑"
+                } else if self.status.is_empty() && self.piano_tool == ui::piano::Tool::PitchAnchor {
                     "双击创建控制点 · 拖动框选 / 移动 · 四边手柄缩放 · Delete 删除 · Esc 取消 · Ctrl+Z 撤销"
                 } else if self.status.is_empty() && self.piano_tool == ui::piano::Tool::PitchDraw {
                     "左键拖动绘制音高 · 右键拖动擦除 · Esc 取消本次绘制 · Ctrl+Z 撤销 · 中键拖动视野"
@@ -464,11 +644,11 @@ impl eframe::App for App {
                 };
                 ui.label(RichText::new(hint).size(11.0).color(ui::theme::MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(self.synthesis.status())
-                            .size(11.0)
-                            .color(ui::theme::MUTED),
-                    );
+                    let status = match self.synthesis.render_percent() {
+                        Some(percent) => format!("{} {percent}%", self.synthesis.status()),
+                        None => self.synthesis.status().to_owned(),
+                    };
+                    ui.label(RichText::new(status).size(11.0).color(ui::theme::MUTED));
                 });
             });
         }
@@ -476,8 +656,16 @@ impl eframe::App for App {
         ui::rename::show(self, &ctx);
         if self.pending.is_none() && self.error.is_none() {
             ui::time_edit::show(self, &ctx);
+            ui::quantize::show(self, &ctx);
+            ui::tempo_detect::show(self, &ctx);
+            ui::audio_notes::show(self, &ctx);
+            ui::ornament::show(self, &ctx);
+            ui::export_dialog::show(self, &ctx);
             ui::fill_lyrics::show(self, &ctx);
+            ui::lyric_studio::show(self, &ctx);
             ui::midi_import::show(self, &ctx);
+            ui::guide::show(self, &ctx);
+            ui::file_browser::show(self, &ctx);
         }
         self.view_pan.end_frame(&ctx);
         ui::piano::end_keyboard_frame(self, &ctx);
@@ -515,5 +703,69 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         ui::piano::cancel_audition(self);
         self.persist_layout();
+    }
+}
+
+/// 保存路径。桌面端弹系统对话框；Android 没有可用对话框，统一写到
+/// 共享目录下的 RynthV 文件夹（/sdcard/RynthV）。
+fn folder_name(folder: ui::file_browser::Folder) -> &'static str {
+    match folder {
+        ui::file_browser::Folder::Databases => "SV2 声库目录",
+        ui::file_browser::Folder::Sv1Databases => "SV1 声库目录",
+        ui::file_browser::Folder::Dictionaries => "词典目录",
+        ui::file_browser::Folder::GameModel => "GAME 模型目录",
+        ui::file_browser::Folder::Project => "默认工程文件夹",
+        ui::file_browser::Folder::Export => "默认导出文件夹",
+    }
+}
+
+fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("文件")
+        .to_string()
+}
+
+fn pick_save_path(name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        Some(crate::platform::android_save_path(name))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::platform::dialog::FileDialog::new()
+            .add_filter("Synthesizer V 工程", &["svp"])
+            .set_file_name(name)
+            .save_file()
+    }
+}
+
+/// 导出路径：桌面弹保存框，Android 统一写到 /sdcard/RynthV。
+fn pick_export_path(name: &str, kind: crate::formats::Kind) -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = kind;
+        Some(crate::platform::android_save_path(name))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::platform::dialog::FileDialog::new()
+            .add_filter(kind.label(), &[kind.extension()])
+            .set_file_name(name)
+            .save_file()
+    }
+}
+
+/// 打开路径。Android 上列出共享目录里最近修改的工程。
+fn pick_open_path() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        crate::platform::android_open_path()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::platform::dialog::FileDialog::new()
+            .add_filter("Synthesizer V 工程", &["svp"])
+            .pick_file()
     }
 }

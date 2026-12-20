@@ -19,6 +19,16 @@ use std::time::Instant;
 pub struct RecomputedAcoustics {
     pub state: OwnerSynthesis,
     pub timings: StageTimings,
+    /// 说明新时间线里哪些帧可以沿用基线 PCM，供渐进式 PCM 存储拼接。
+    pub splice: Splice,
+}
+
+/// 新时间线的拼接参数：改动区之前逐帧不变，改动区之后是基线同一段整体平移。
+pub struct Splice {
+    pub prefix_frames: usize,
+    pub old_suffix: std::ops::Range<usize>,
+    pub new_suffix_start: usize,
+    pub total_frames: usize,
 }
 
 /// The caller supplies separate calculation-record and publication-frame
@@ -49,13 +59,23 @@ pub fn recompute(
         .record_frames
         .last()
         .expect("validated nonempty records");
+    let old_total = *mapping
+        .old_record_frames
+        .last()
+        .expect("validated nonempty records");
+    let old_work = mapping.old_record_frames[edit.work_records.start]
+        ..mapping.old_record_frames[edit.work_records.end];
     let write_frames = edit.write_frames.clone();
     if write_frames.start >= write_frames.end
         || write_frames.start < work_frames.start
         || write_frames.end > work_frames.end
-        || base.pitch.pitch.len() != total
-        || base.pitch.predicted_controls.slope.len() != total
-        || base.pitch.predicted_controls.offset.len() != total
+        || base.pitch.pitch.len() != old_total
+        || base.pitch.predicted_controls.slope.len() != old_total
+        || base.pitch.predicted_controls.offset.len() != old_total
+        || old_work.start > old_work.end
+        || old_work.end > old_total
+        || old_work.start > work_frames.start
+        || old_total - old_work.end != total - work_frames.end
     {
         return Err(VoiceError::new(
             "Pitch replacement bounds differ from the owner timeline",
@@ -107,13 +127,35 @@ pub fn recompute(
         ));
     }
     crate::synthesis::engine::pitch::apply_pitch_delta(phrase, &mut patch, work_frames.start)?;
-    let local = write_frames.start - work_frames.start..write_frames.end - work_frames.start;
+    // 新时间线 = 基线前缀 + 本地重算的整个工作区 + 整体平移后的基线后缀。
+    let splice = |prefix: &[f32], middle: &[f32], suffix: &[f32]| -> Result<Vec<f32>> {
+        if prefix.len() + middle.len() + suffix.len() != total {
+            return Err(VoiceError::new(
+                "Local pitch splice differs from the owner timeline",
+            ));
+        }
+        let mut output = Vec::with_capacity(total);
+        output.extend_from_slice(prefix);
+        output.extend_from_slice(middle);
+        output.extend_from_slice(suffix);
+        Ok(output)
+    };
     let mut pitch = base.pitch.clone();
-    pitch.pitch[write_frames.clone()].copy_from_slice(&patch.pitch[local.clone()]);
-    pitch.predicted_controls.slope[write_frames.clone()]
-        .copy_from_slice(&patch.predicted_controls.slope[local.clone()]);
-    pitch.predicted_controls.offset[write_frames]
-        .copy_from_slice(&patch.predicted_controls.offset[local]);
+    pitch.pitch = splice(
+        &base.pitch.pitch[..old_work.start],
+        &patch.pitch,
+        &base.pitch.pitch[old_work.end..],
+    )?;
+    pitch.predicted_controls.slope = splice(
+        &base.pitch.predicted_controls.slope[..old_work.start],
+        &patch.predicted_controls.slope,
+        &base.pitch.predicted_controls.slope[old_work.end..],
+    )?;
+    pitch.predicted_controls.offset = splice(
+        &base.pitch.predicted_controls.offset[..old_work.start],
+        &patch.predicted_controls.offset,
+        &base.pitch.predicted_controls.offset[old_work.end..],
+    )?;
     let pitch_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     checkpoint(RenderStage::Timbre)?;
@@ -142,6 +184,12 @@ pub fn recompute(
             pitch_ms,
             timbre_ms,
             ..StageTimings::default()
+        },
+        splice: Splice {
+            prefix_frames: old_work.start,
+            old_suffix: old_work.end..old_total,
+            new_suffix_start: work_frames.end,
+            total_frames: total,
         },
     })
 }

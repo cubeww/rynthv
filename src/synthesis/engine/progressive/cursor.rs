@@ -20,6 +20,7 @@ pub struct Cursor<'network, 'tree> {
     setup_timbre_ms: f64,
     pending: Option<TimbreOutput>,
     pending_offset: usize,
+    blocks: usize,
 }
 
 impl Cursor<'_, '_> {
@@ -73,6 +74,7 @@ impl PreparedRender {
             setup_timbre_ms,
             pending: None,
             pending_offset: 0,
+            blocks: 0,
         }))
     }
 
@@ -166,7 +168,22 @@ impl PreparedRender {
             .produced_samples
             .checked_add(output.pcm.primary.values.len())
             .ok_or_else(|| VoiceError::new("Progressive PCM sample count overflow"))?;
-        let fresh = PcmComponents::new(origin, output.pcm)?;
+        cursor.blocks += 1;
+        if cursor.blocks <= 3 {
+            crate::diagnostics::note(&format!(
+                "渲染：第 {} 块完成 · {:.2} 秒音频",
+                cursor.blocks,
+                output.pcm.primary.values.len() as f64 / f64::from(SAMPLE_RATE)
+            ));
+        }
+        if cursor.blocks % 32 == 0 {
+            crate::diagnostics::note_memory(&format!(
+                "渲染推进 {:.1} 秒",
+                cursor.produced_samples as f64 / f64::from(SAMPLE_RATE)
+            ));
+        }
+        let gates = self.acoustic.prepared.phrase.voiced_spans();
+        let fresh = PcmComponents::with_gates(origin, output.pcm, std::sync::Arc::from(gates))?;
         let chunks = self
             .pcm
             .push(&mut cursor.segment, &fresh, output.natural_final)?;

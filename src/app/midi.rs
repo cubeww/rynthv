@@ -32,13 +32,25 @@ impl App {
         ui::tempo_input::finish(self);
         self.commit_lyric();
         self.editor.finish();
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("导入 MIDI")
-            .add_filter("MIDI 文件", &["mid", "midi"])
-            .pick_file()
-        else {
+        let path = if cfg!(target_os = "android") {
+            crate::android_entry::log("导入 MIDI：显示内置文件浏览器");
+            self.browser = Some(ui::file_browser::FileBrowser::import_midi(mode));
             return;
+        } else {
+            let Some(path) = crate::platform::dialog::FileDialog::new()
+                .set_title("导入 MIDI")
+                .add_filter("MIDI 文件", &["mid", "midi"])
+                .pick_file()
+            else {
+                return;
+            };
+            path
         };
+        self.begin_midi_import_at(mode, path, ctx);
+    }
+
+    /// 已经选好文件，直接读。
+    pub fn begin_midi_import_at(&mut self, mode: MidiImportMode, path: PathBuf, ctx: &Context) {
         let (tx, rx) = mpsc::channel();
         let source = path.clone();
         let repaint = ctx.clone();

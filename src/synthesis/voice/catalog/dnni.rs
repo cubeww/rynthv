@@ -25,8 +25,17 @@ pub(super) fn scan(
         if !revision.file_type()?.is_dir() {
             continue;
         }
-        let Ok(version) = revision.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
+        let name = revision.file_name().to_string_lossy().into_owned();
+        // 版本目录正常叫 `201`、`100` 这类数字；用户改名后用声库配置里自带的 version 兜底。
+        let version = match name.parse::<u32>() {
+            Ok(version) => version,
+            Err(_) => match resource::configuration(&revision.path(), &context) {
+                Ok(configuration) => match configuration.version.parse::<u32>() {
+                    Ok(version) => version,
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            },
         };
         let mut entry = VoiceCatalogEntry {
             database_id: database_id.to_string(),
@@ -39,6 +48,7 @@ pub(super) fn scan(
             genres: Vec::new(),
             pitch_range: None,
             languages: Vec::new(),
+            styles: Vec::new(),
             icon_path: None,
             availability: VoiceAvailability::Loadable,
         };
@@ -52,10 +62,15 @@ pub(super) fn scan(
                 };
                 entry.family = Some(family);
                 let missing = configuration.models.missing(configuration.model_version);
+                // 新版 R3 声库常常不带本地时长模型，靠共享时长模型目录补齐；
+                // 只要共享目录里有时长模型就照常列出，真正加载时由 prepare 按结构匹配挑选。
+                let only_duration_missing = missing.len() == 1
+                    && missing[0] == "时长"
+                    && crate::synthesis::duration_models::available();
                 if configuration.version != version.to_string() {
                     entry.availability =
                         VoiceAvailability::Unsupported("声库配置版本与目录版本不一致".to_owned());
-                } else if !missing.is_empty() {
+                } else if !missing.is_empty() && !only_duration_missing {
                     entry.availability = VoiceAvailability::Unsupported(format!(
                         "缺少本地{}模型，当前安装内容无法在本机合成",
                         missing.join("、")
@@ -64,6 +79,8 @@ pub(super) fn scan(
                 entry.display_name = configuration.name;
                 entry.vendor = configuration.vendor;
                 entry.languages = configuration.languages;
+                // 声库声明的唱法：切换歌声时按这份清单清掉新声库不支持的参数。
+                entry.styles.clone_from(&configuration.styles);
                 if let Some(display) = metadata.lookup(&entry.display_name, &entry.vendor) {
                     entry.genres.clone_from(&display.genres);
                     entry.pitch_range.clone_from(&display.pitch_range);
@@ -74,10 +91,16 @@ pub(super) fn scan(
                     }
                     entry.icon_path.clone_from(&display.icon_path);
                 }
+                if entry.icon_path.is_none() {
+                    entry.icon_path = super::directory_icon(&entry.directory);
+                }
             }
             Err(error) => {
                 entry.availability = VoiceAvailability::Unsupported(error.to_string());
             }
+        }
+        if entry.icon_path.is_none() {
+            entry.icon_path = super::directory_icon(&entry.directory);
         }
         catalog.entries.push(entry);
     }

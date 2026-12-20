@@ -25,6 +25,8 @@ pub(super) struct Snapshot {
 enum Command {
     Transport(u64, Transport),
     Audition,
+    /// 丢掉当前设备流，下次用到时重新查默认设备（UI 的“重连音频”按钮）。
+    RestartDevice,
     Quit,
 }
 
@@ -109,6 +111,11 @@ impl Playback {
         self.looping
             .set_range(range)
             .map_err(|error| error.to_string())
+    }
+
+    /// 手动重连音频设备：把播放器整体丢掉重建，等价于"重启 App 才会响"。
+    pub fn restart_device(&self) {
+        let _ = self.tx.send(Command::RestartDevice);
     }
 
     pub fn audition_key(&self, note: Option<u8>) {

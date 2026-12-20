@@ -4,6 +4,7 @@ mod features;
 mod input;
 mod program;
 mod queue;
+mod sixteen;
 
 use std::sync::Arc;
 
@@ -16,7 +17,46 @@ use crate::synthesis::{
 };
 use features::Features;
 use input::Input;
-use program::Program;
+
+/// 按音色架构分派到两代流式程序。
+enum Program<'network, 'tree> {
+    Sixteen(Box<sixteen::Program16<'network, 'tree>>),
+    Nineteen(Box<program::Program<'network, 'tree>>),
+}
+
+impl<'network, 'tree> Program<'network, 'tree> {
+    fn new(network: &'network TimbreNetwork<'tree>, input: Input) -> Self {
+        match network.layout.architecture {
+            super::config::TimbreArchitecture::Sixteen => {
+                Self::Sixteen(Box::new(sixteen::Program16::new(network, input)))
+            }
+            super::config::TimbreArchitecture::Nineteen { .. } => {
+                Self::Nineteen(Box::new(program::Program::new(network, input)))
+            }
+        }
+    }
+
+    fn advance(&mut self, frames: usize) -> Result<TimbreOutput> {
+        match self {
+            Self::Sixteen(value) => value.advance(frames),
+            Self::Nineteen(value) => value.advance(frames),
+        }
+    }
+
+    fn input(&self) -> &Input {
+        match self {
+            Self::Sixteen(value) => &value.input,
+            Self::Nineteen(value) => &value.input,
+        }
+    }
+
+    fn consumed(&self) -> usize {
+        match self {
+            Self::Sixteen(value) => value.consumed,
+            Self::Nineteen(value) => value.consumed,
+        }
+    }
+}
 
 pub struct TimbreStream<'network, 'tree> {
     program: Program<'network, 'tree>,
@@ -83,15 +123,15 @@ impl<'network, 'tree> TimbreStream<'network, 'tree> {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.program.consumed == self.program.input.features.frames()
+        self.program.consumed() == self.program.input().features.frames()
     }
 
     pub fn first_frame(&self) -> usize {
-        self.program.input.first_frame
+        self.program.input().first_frame
     }
 
     pub fn total_frames(&self) -> usize {
-        self.program.input.first_frame + self.program.input.features.frames()
+        self.program.input().first_frame + self.program.input().features.frames()
     }
 
     /// Materialize a requested prefix through the same streaming numerical

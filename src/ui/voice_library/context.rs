@@ -58,6 +58,7 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
     let mut import = false;
     let mut cancel = false;
     let mut edited = false;
+    let mut pick_file = false;
     let mut source = dialog.source;
     let importing = dialog.phase == ContextImportPhase::Importing;
     let modal = Modal::new(Id::new("voice-model-context-import")).show(ctx, |ui| {
@@ -99,7 +100,9 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
         });
         ui.separator();
         ui.add_enabled_ui(!importing, |ui| {
-            edited = fields::show(ui, dialog);
+            let outcome = fields::show(ui, dialog);
+            edited = outcome.edited;
+            pick_file = outcome.pick_file;
         });
         if edited {
             dialog.error = None;
@@ -138,6 +141,9 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
     let source_changed = source != dialog.source;
     if edited {
         app.synthesis.clear_context_import_error();
+    }
+    if pick_file {
+        app.browser = Some(crate::ui::file_browser::FileBrowser::context_file());
     }
     if cancel {
         app.synthesis.cancel_context_import();

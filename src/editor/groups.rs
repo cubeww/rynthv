@@ -39,6 +39,76 @@ impl Editor {
         self.selected.clear();
         id
     }
+
+    /// 同一音符组被多条音轨引用时视为“链接组”。
+    pub fn is_group_linked(&self, reference: EntityId) -> bool {
+        let Some(target) = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(Track::references)
+            .find(|r| r.id == reference)
+        else {
+            return false;
+        };
+        self.project
+            .tracks
+            .iter()
+            .flat_map(Track::references)
+            .filter(|r| r.group_id == target.group_id)
+            .count()
+            > 1
+    }
+
+    /// 解除组链接：给这条引用一份独立的音符组副本，其他引用不受影响。
+    pub fn unlink_group(&mut self, reference: EntityId) -> bool {
+        if self.is_editing() || !self.is_group_linked(reference) {
+            return false;
+        }
+        let Some(group_id) = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(Track::references)
+            .find(|r| r.id == reference)
+            .map(|r| r.group_id.clone())
+        else {
+            return false;
+        };
+        let Some(mut group) = self.project.group(&group_id).cloned() else {
+            return false;
+        };
+        let old_ids: Vec<EntityId> = group.notes.iter().map(|n| n.id).collect();
+        group.uuid = uuid::Uuid::new_v4().to_string();
+        for note in &mut group.notes {
+            note.renew_identity();
+        }
+        let new_ids: Vec<EntityId> = group.notes.iter().map(|n| n.id).collect();
+        let new_uuid = group.uuid.clone();
+        self.begin("解除组链接");
+        self.project.library.push(group);
+        for track in &mut self.project.tracks {
+            if track.main_ref.id == reference {
+                track.main_ref.group_id = new_uuid.clone();
+            }
+            for r in &mut track.groups {
+                if r.id == reference {
+                    r.group_id = new_uuid.clone();
+                }
+            }
+        }
+        if self.reference == Some(reference) {
+            self.selected = old_ids
+                .iter()
+                .zip(&new_ids)
+                .filter(|(old, _)| self.selected.contains(old))
+                .map(|(_, new)| *new)
+                .collect();
+        }
+        self.finish();
+        true
+    }
+
     pub fn add_group_at(&mut self, track: EntityId, at: i64) {
         if self
             .project
@@ -231,6 +301,116 @@ impl Editor {
         self.project.tracks.insert(target, track);
         self.update_track_order();
         self.finish();
+    }
+    /// 把音轨拖到指定位置（0 起，按最终顺序算）。
+    pub fn move_track_to(&mut self, id: EntityId, target: usize) -> bool {
+        let Some(index) = self.project.tracks.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let target = target.min(self.project.tracks.len().saturating_sub(1));
+        if index == target {
+            return false;
+        }
+        self.begin("调整音轨顺序");
+        let track = self.project.tracks.remove(index);
+        self.project.tracks.insert(target, track);
+        self.update_track_order();
+        self.finish();
+        true
+    }
+    /// 在 at 处把音轨切成两条：切点之后的内容落到紧随其后的新音轨，
+    /// 跨过切点的音符两边各留一半，附加音符组按可见窗口拆成两个引用。
+    pub fn split_track(&mut self, id: EntityId, at: i64) -> Result<String, String> {
+        let Some(index) = self.project.tracks.iter().position(|t| t.id == id) else {
+            return Err("找不到这条音轨".into());
+        };
+        if at <= 0 {
+            return Err("先把播放头移到要切分的位置（不能在 0 处切）".into());
+        }
+        if self.project.tracks[index].is_instrumental() {
+            return Err("伴奏轨暂不支持切分".into());
+        }
+        let carries = {
+            let track = &self.project.tracks[index];
+            track
+                .main_group
+                .notes
+                .iter()
+                .any(|note| note.onset + note.duration > at)
+                || track.groups.iter().any(|reference| reference.visible_end() > at)
+        };
+        if !carries {
+            return Err("切分位置之后没有内容，播放头往后挪一点再切".into());
+        }
+
+        let name = self.project.tracks[index].name.clone();
+        let color = self.project.next_track_color();
+        let mut tail = Track::new(self.project.tracks.len());
+        tail.name = format!("{name} · 切分");
+        tail.disp_color = color;
+
+        self.begin("切分音轨");
+        // 主音符组：onset 相对主引用，先换算成绝对位置再比切点。
+        let offset = self.project.tracks[index].main_ref.blick_offset;
+        let mut kept = Vec::new();
+        let mut moved = Vec::new();
+        for mut note in std::mem::take(&mut self.project.tracks[index].main_group.notes) {
+            let start = note.onset + offset;
+            let end = start + note.duration;
+            if start >= at {
+                note.onset = start;
+                moved.push(note);
+            } else if end > at {
+                let mut rest = note.clone();
+                rest.renew_identity();
+                rest.onset = at;
+                rest.duration = end - at;
+                rest.phonemes.clear();
+                note.duration = at - start;
+                note.phonemes.clear();
+                kept.push(note);
+                moved.push(rest);
+            } else {
+                kept.push(note);
+            }
+        }
+        self.project.tracks[index].main_group.notes = kept;
+        tail.main_group.notes = moved;
+        // 主引用原本若写死了结尾，切点之后交给新轨。
+        if self.project.tracks[index].main_ref.blick_absolute_end >= 0 {
+            self.project.tracks[index].main_ref.blick_absolute_end = at;
+        }
+
+        // 附加音符组：整块在切点后的搬走，跨切点的两边各挂一个可见窗口。
+        let mut rest_groups = Vec::new();
+        for mut reference in std::mem::take(&mut self.project.tracks[index].groups) {
+            if reference.blick_absolute_begin >= at {
+                tail.groups.push(reference);
+            } else if reference.visible_end() > at {
+                let mut right = reference.clone();
+                right.renew_identity();
+                right.blick_absolute_begin = at;
+                reference.blick_absolute_end = at;
+                rest_groups.push(reference);
+                tail.groups.push(right);
+            } else {
+                rest_groups.push(reference);
+            }
+        }
+        self.project.tracks[index].groups = rest_groups;
+
+        self.project.tracks.insert(index + 1, tail);
+        self.update_track_order();
+        // 选中的音符可能已经搬到新轨，清掉选择免得后续编辑打空。
+        self.reference = None;
+        self.selected.clear();
+        self.finish();
+        #[cfg(target_os = "android")]
+        crate::android_entry::log(format!(
+            "切分音轨：{name} @ {at}，新轨在 {}",
+            index + 1
+        ));
+        Ok(format!("已在播放头处切分音轨：{name}"))
     }
     fn update_track_order(&mut self) {
         for (index, track) in self.project.tracks.iter_mut().enumerate() {

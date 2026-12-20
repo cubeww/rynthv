@@ -113,8 +113,25 @@ impl PreparedTree {
         )
     }
 
+    /// 读取独立的编辑器模型文件（例如装饰音符用的 `ornamentation.dnni`）。
+    pub(crate) fn load_inline_model(path: &std::path::Path) -> Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+            return Err(VoiceError::new("独立模型文件无效或超过 64 MB 上限"));
+        }
+        let bytes = std::fs::read(path)?;
+        Self::prepare_embedded(&bytes)
+    }
+
     pub(crate) fn prepare_embedded(bytes: &[u8]) -> Result<Self> {
-        let records = super::embedded::parse(bytes)?;
+        Self::prepare_records(super::embedded::parse(bytes)?)
+    }
+
+    /// 用已经解析好的内联记录建执行树（Flat 的四个模型走这条路）。
+    pub(crate) fn prepare_records(records: Vec<super::embedded::Record>) -> Result<Self> {
+        if records.is_empty() {
+            return Err(VoiceError::new("模型里没有任何记录"));
+        }
         let root = records.len() - 1;
         let mut nodes = Vec::with_capacity(records.len());
         let mut resources = Vec::with_capacity(records.len());

@@ -99,6 +99,16 @@ pub(super) struct DeviceState {
 }
 
 impl DeviceState {
+    /// 当前失败码：0 = 正常，1/2/5 = 可以靠重建流恢复。
+    pub fn failure_code(&self) -> u8 {
+        self.failure.load(Ordering::Acquire)
+    }
+
+    /// 重建流之前先把粘住的错误清掉，否则 `start_output` 会一直返回旧错误。
+    pub fn clear_failure(&self) {
+        self.failure.store(0, Ordering::Release);
+    }
+
     pub fn error(&self) -> Option<AudioError> {
         let message = match self.failure.load(Ordering::Acquire) {
             0 => return None,

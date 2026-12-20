@@ -24,7 +24,7 @@ pub(super) fn show(ui: &mut Ui) {
                 ("重复音符", "Ctrl+D"),
                 ("删除音符", "Delete"),
                 ("取消选择", "Esc"),
-                ("填入歌词", "Ctrl+L"),
+                ("批量编辑歌词", "Ctrl+L"),
                 ("静音音符", "Ctrl+M"),
                 ("重录新的采样", "Alt+T"),
                 ("裁剪保留使用采样", "Shift+Alt+T"),

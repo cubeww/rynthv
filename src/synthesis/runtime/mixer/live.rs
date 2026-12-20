@@ -9,6 +9,7 @@ use crate::synthesis::{
         LiveAudio, RenderedAudio,
         live::{LIVE_BLOCK_FRAMES, LIVE_CHANNELS, LIVE_SAMPLE_RATE},
     },
+    effects::{self, Choir, Configuration, choir},
     plan::{OwnerId, RenderPlan},
 };
 use spans::ReadySpans;
@@ -21,6 +22,10 @@ use std::{
 struct Owner {
     coverage: Range<usize>,
     controls: Controls,
+    /// 已启用的轨道效果链；生效时覆盖范围会追加混响尾音。
+    effects: Option<Configuration>,
+    /// 已启用的齐唱（`mixer.choir`）。
+    choir: Option<Choir>,
     ready: ReadySpans,
 }
 
@@ -38,7 +43,7 @@ impl LiveMixer {
             if coverage.sample_rate == 0 || coverage.sample_end.0 < coverage.sample_start.0 {
                 return Err(format!("音符组 {} 的音频覆盖范围无效", id.0));
             }
-            let coverage = native_bound(coverage.sample_start.0, coverage.sample_rate)?
+            let mut coverage = native_bound(coverage.sample_start.0, coverage.sample_rate)?
                 ..native_bound(coverage.sample_end.0, coverage.sample_rate)?;
             total_frames = total_frames.max(coverage.end);
             let output = plan
@@ -60,11 +65,19 @@ impl LiveMixer {
             {
                 continue;
             }
+            let effects = controls.effects.clone();
+            let choir = controls.choir;
+            if let Some(configuration) = &effects {
+                coverage.end = coverage.end.saturating_add(effects::tail(configuration));
+            }
+            total_frames = total_frames.max(coverage.end);
             owners.insert(
                 *id,
                 Owner {
                     coverage,
                     controls,
+                    effects,
+                    choir,
                     ready: ReadySpans::default(),
                 },
             );
@@ -94,9 +107,8 @@ impl LiveMixer {
             let Some(owner) = self.owners.get_mut(id) else {
                 continue;
             };
-            let range = owner
-                .ready
-                .insert_audio(Arc::clone(&audio), &owner.coverage)?;
+            let audio = owner.processed(audio.clone())?;
+            let range = owner.ready.insert_audio(audio, &owner.coverage)?;
             if !range.is_empty() {
                 dirty = Some(match dirty {
                     Some(previous) => previous.start.min(range.start)..previous.end.max(range.end),
@@ -121,6 +133,7 @@ impl LiveMixer {
         let Some(owner) = self.owners.get_mut(&id) else {
             return Ok(());
         };
+        let audio = owner.processed(audio)?;
         let range = owner.coverage.clone();
         let mut ready = ReadySpans::default();
         ready.insert_silence(range.clone());
@@ -215,11 +228,32 @@ impl LiveMixer {
             for owner in relevant {
                 owner.ready.mix_into(&range, &owner.controls, &mut samples);
             }
+            super::limit_output(&mut samples);
             source
                 .publish(index, samples.into())
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+}
+
+impl Owner {
+    /// 对到达的音符组音频应用当前音轨的效果链；处理结果从原起点开始并
+    /// 追加尾音帧，随后由 `insert_audio` 裁剪到（已延长的）覆盖范围。
+    fn processed(&self, audio: Arc<RenderedAudio>) -> Result<Arc<RenderedAudio>, String> {
+        // 齐唱先把干声叠成多声部，效果链再作用在叠好的声音上（与导出顺序一致）。
+        let audio = match self.choir {
+            Some(settings) => Arc::new(choir::apply(&audio, settings, self.coverage.start)?),
+            None => audio,
+        };
+        match &self.effects {
+            Some(configuration) => Ok(Arc::new(effects::process_audio(
+                &audio,
+                configuration,
+                true,
+            )?)),
+            None => Ok(audio),
+        }
     }
 }
 

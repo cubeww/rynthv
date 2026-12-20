@@ -103,21 +103,18 @@ pub fn draw_notes(app: &App, ui: &Ui, canvas: Rect, groups: &[SceneGroup]) {
                 2.0
             };
             painter.rect_filled(r, corner_radius, color);
-            if !drawing_pitch {
-                painter.rect_stroke(
-                    r,
-                    corner_radius,
-                    Stroke::new(
-                        0.7,
-                        if selected {
-                            colors.highlight
-                        } else {
-                            colors
-                                .accent
-                                .gamma_multiply(if active { 0.7 } else { 0.35 })
-                        },
-                    ),
-                    StrokeKind::Inside,
+            // 不再画亮色描边：选中的音符靠填充色区分，描边会把手写歌词和音高压得看不清。
+            // 选中的音符在右边画一个小竖条：提示这里可以拖着改长度。
+            if selected && r.width() > 20.0 {
+                let height = (r.height() - 6.0).max(4.0);
+                let handle = Rect::from_center_size(
+                    pos2(r.right() - 3.5, r.center().y),
+                    vec2(2.5, height),
+                );
+                painter.rect_filled(
+                    handle,
+                    1.0,
+                    color.gamma_multiply(if note.muted() { 0.35 } else { 0.55 }),
                 );
             }
             painter
@@ -126,7 +123,7 @@ pub fn draw_notes(app: &App, ui: &Ui, canvas: Rect, groups: &[SceneGroup]) {
                     r.left_center() + vec2(6.0, 0.0),
                     Align2::LEFT_CENTER,
                     &note.lyrics,
-                    FontId::proportional(12.0),
+                    FontId::proportional(lyric_size(r, &note.lyrics)),
                     if drawing_pitch || (note.muted() && active) {
                         TEXT
                     } else if active {
@@ -154,6 +151,17 @@ pub fn headers(app: &mut App, ui: &mut Ui, canvas: Rect, groups: &[SceneGroup]) 
         let painter = ui.painter().with_clip_rect(header_clip);
         if !r.intersects(canvas) {
             continue;
+        }
+        if !g.reference.mute {
+            crate::ui::render_progress::paint(
+                app,
+                ui,
+                track,
+                crate::synthesis::plan::OwnerId(g.reference.id),
+                r,
+                canvas,
+                &app.view.piano,
+            );
         }
         painter.rect_stroke(r, 2, Stroke::new(1.0, color), StrokeKind::Inside);
         let name = app
@@ -248,4 +256,13 @@ pub fn headers(app: &mut App, ui: &mut Ui, canvas: Rect, groups: &[SceneGroup]) 
     if app.group_gesture.as_ref().is_some_and(|g| !g.arrangement) {
         group_edit::update(app, ui.ctx(), None);
     }
+}
+
+/// 音符里的歌词字号跟着音符大小走：行高放大歌词就变大，音符窄了按字宽收一点，
+/// 免得歌词顶出音符右边缘。
+pub(super) fn lyric_size(note: Rect, text: &str) -> f32 {
+    let height = (note.height() * 0.58).clamp(6.0, 40.0);
+    let chars = text.chars().count().max(1) as f32;
+    let room = (note.width() - 10.0).max(4.0) / (chars * 0.62);
+    height.min(room.max(6.0))
 }

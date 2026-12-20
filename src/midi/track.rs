@@ -170,10 +170,26 @@ impl Track {
         if value.len() > MAX_TEXT {
             return Err(format!("MIDI 名称或歌词单项长度超过 {MAX_TEXT} 字节"));
         }
-        let text = String::from_utf8_lossy(value);
-        if matches!(text, std::borrow::Cow::Owned(_)) {
-            self.diagnostics.lossy_text += 1;
-        }
+        // 歌词/轨名的编码与 OpenUtau 的 MidiWriter.EncodingDetector 一致：
+        // 先按 UTF-8 读，不行再试日文（Shift-JIS）和中文（GBK），都不行才 lossy。
+        let text = if let Ok(text) = std::str::from_utf8(value) {
+            std::borrow::Cow::Borrowed(text)
+        } else {
+            let decoded = [encoding_rs::SHIFT_JIS, encoding_rs::GBK]
+                .into_iter()
+                .find_map(|encoding| {
+                    encoding
+                        .decode_without_bom_handling_and_without_replacement(value)
+                        .map(|text| std::borrow::Cow::Owned(text.into_owned()))
+                });
+            match decoded {
+                Some(text) => text,
+                None => {
+                    self.diagnostics.lossy_text += 1;
+                    String::from_utf8_lossy(value)
+                }
+            }
+        };
         Ok(text.trim_matches(['\0', '\u{feff}']).trim().to_owned())
     }
 }

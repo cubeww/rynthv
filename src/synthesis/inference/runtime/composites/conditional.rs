@@ -47,6 +47,11 @@ impl ConditionalState {
                 "Conditional branch lists have invalid lengths",
             ));
         }
+        if config.prunable_layers >= layers {
+            return Err(VoiceError::new(
+                "Conditional pruning count would remove the complete stack",
+            ));
+        }
         let mut lists = lists.into_iter();
         Ok(Self {
             config,

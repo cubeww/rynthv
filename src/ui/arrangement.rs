@@ -139,6 +139,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             && app.audio_drag.is_none()
             && !app.view_pan.is_active(),
     );
+    let seek_before = app.editor.transport.position;
     loop_region::show(
         ui,
         Id::new("arrangement-ruler"),
@@ -154,6 +155,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 && app.audio_drag.is_none(),
         },
     );
+    // 点标尺改播放头：钢琴窗跟着跳到指针所在的小节。
+    if app.editor.transport.position != seek_before {
+        let (_, bar_start) = app
+            .editor
+            .project
+            .time
+            .bar_at(app.editor.transport.position);
+        app.piano_focus = Some(bar_start);
+    }
     draw_ruler(
         ui,
         ruler,

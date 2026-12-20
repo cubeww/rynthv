@@ -22,7 +22,7 @@ pub const FEATURE_TYPE_ID: [u8; 16] = [
 
 /// Empty ownership slot representing an absent optional projection or head.
 /// It is not an Identity operator.
-const EMPTY_SLOT_TYPE_ID: [u8; 16] = [
+pub(crate) const EMPTY_SLOT_TYPE_ID: [u8; 16] = [
     0xd8, 0x9e, 0x1b, 0x8a, 0x6c, 0x01, 0xd9, 0x3d, 0x18, 0xa8, 0xd1, 0xa7, 0x40, 0x1e, 0x1c, 0x0e,
 ];
 
@@ -165,11 +165,15 @@ impl FeatureNetwork<'_> {
                     row[output.full_width - width..].copy_from_slice(values);
                 }
             }
-            _ => {
-                return Err(VoiceError::new(
-                    "Feature frame condition presence differs from its model",
+            // 模型声明了帧条件宽度，但这一代声库没有对应的条件源（原版同样只传
+            // None）。条件通道是可加的旁路输入，留零行等于中性，比整句失败有用。
+            None => {
+                crate::diagnostics::note(&format!(
+                    "特征帧条件：模型宽度 {width} 但没有条件源，按全零旁路继续"
                 ));
             }
+            // 宽度为 0却给了条件行：模型不消费这段旁路，直接忽略。
+            Some(_) => {}
         }
         Ok(output)
     }

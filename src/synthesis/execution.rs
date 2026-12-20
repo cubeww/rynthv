@@ -79,3 +79,9 @@ pub fn scope<T>(cancellation: Cancellation, run: impl FnOnce() -> T) -> T {
     let _restore = Restore(previous);
     run()
 }
+
+/// R2 标准版的自动 F0 网络在没有 GRU 权重时必须跳过 GRU 累加。
+/// 本移植暂不提供自动 F0（走宿主音高 HostComplete），固定返回 false。
+pub fn zero_gru_weights() -> bool {
+    false
+}

@@ -31,6 +31,7 @@ pub struct ExpansionInput<'a> {
     pub second_durations: &'a [u32],
 }
 
+#[derive(Debug)]
 pub struct ExpandedFeatures {
     pub frames: usize,
     pub full_width: usize,

@@ -2,7 +2,10 @@
 //! never by the sizes returned by a single convolution call.
 use super::super::{
     TimbreNetwork, TimbreOutput,
+    config::TimbreArchitecture,
     features::{assemble_normalized_acoustics, insert_vocoder_pitch, pitch_embedding},
+    refinement::Refinement,
+    sampling::SamplerChildren,
 };
 use super::{
     conditions,
@@ -83,7 +86,27 @@ impl<'network, 'tree> Program<'network, 'tree> {
         let network = self.network;
         let layout = &network.layout;
         let sampler = &network.sampler;
-        let refinement = &network.refinement;
+        let SamplerChildren::Nineteen(children) = &sampler.children else {
+            return Err(VoiceError::new(
+                "19 子节点程序收到了另一种采样头架构",
+            ));
+        };
+        let Refinement::Nineteen(refinement) = &network.refinement else {
+            return Err(VoiceError::new(
+                "19 子节点程序收到了另一种细化层架构",
+            ));
+        };
+        let TimbreArchitecture::Nineteen {
+            encoder,
+            encoded_affine,
+            decoder,
+            decoded_affine,
+        } = layout.architecture
+        else {
+            return Err(VoiceError::new(
+                "19 子节点程序收到了另一种音色架构",
+            ));
+        };
         let start = self.consumed;
         let end = start
             .saturating_add(max_frames)
@@ -128,11 +151,11 @@ impl<'network, 'tree> Program<'network, 'tree> {
         {
             *value = (*value + pitch) + impulse;
         }
-        let encoded = runtime.execute(layout.encoder, &sum, final_batch)?;
+        let encoded = runtime.execute(encoder, &sum, final_batch)?;
         self.encoded
-            .push(&runtime.execute(layout.encoded_affine, &encoded, final_batch)?)?;
+            .push(&runtime.execute(encoded_affine, &encoded, final_batch)?)?;
         self.down_controls.push(&runtime.execute(
-            sampler.children[2],
+            children[2],
             &input.controls.slice_frames(start..end)?,
             final_batch,
         )?)?;
@@ -154,10 +177,10 @@ impl<'network, 'tree> Program<'network, 'tree> {
         )?;
         self.ppg_rows = low_range.end;
         let hidden =
-            runtime.execute_conditioned(sampler.children[0], &noise, &condition, final_batch)?;
+            runtime.execute_conditioned(children[0], &noise, &condition, final_batch)?;
         self.ppg_hidden.push(&hidden)?;
-        let ppg_latent = runtime.execute(sampler.children[1], &hidden, final_batch)?;
-        let output_controls = runtime.execute(sampler.children[3], &hidden, final_batch)?;
+        let ppg_latent = runtime.execute(children[1], &hidden, final_batch)?;
+        let output_controls = runtime.execute(children[3], &hidden, final_batch)?;
         self.controls.push(&self.control_hold.extend(
             output_controls,
             target,
@@ -199,14 +222,14 @@ impl<'network, 'tree> Program<'network, 'tree> {
         )?;
         self.timbre_rows = timbre_range.end;
         let hidden =
-            runtime.execute_conditioned(sampler.children[4], &data, &condition, final_batch)?;
-        let latent = runtime.execute(sampler.children[5], &hidden, final_batch)?;
-        let decoded = runtime.execute(layout.decoder, &latent, final_batch)?;
+            runtime.execute_conditioned(children[4], &data, &condition, final_batch)?;
+        let latent = runtime.execute(children[5], &hidden, final_batch)?;
+        let decoded = runtime.execute(decoder, &latent, final_batch)?;
         let decoded = self
             .decoder_hold
             .extend(decoded, target, final_batch, false)?;
         self.decoded
-            .push(&runtime.execute(layout.decoded_affine, &decoded, final_batch)?)?;
+            .push(&runtime.execute(decoded_affine, &decoded, final_batch)?)?;
         let (refined, decoded) = align(&mut self.refined_spectral, &mut self.decoded, final_batch)?;
         let spectral = runtime.execute_conditioned(
             layout.spectral_network,

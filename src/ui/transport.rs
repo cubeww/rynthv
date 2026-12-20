@@ -12,7 +12,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let controls = Rect::from_center_size(
         pos2(rect.center().x, rect.center().y - 1.0),
-        vec2(520.0, 30.0),
+        vec2(590.0, 30.0),
     );
     let mut bar = child(ui, controls, "transport-buttons");
     bar.horizontal_centered(|ui| {
@@ -22,6 +22,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .size(vec2(32.0, 30.0))
                 .icon_size(21.0)
         };
+        // 撤回 / 重做：手机上没有 Ctrl+Z，直接放在播放条最左边。
+        if glyph(ui, "↶", "撤回（Ctrl+Z）", app.editor.can_undo()) {
+            app.editor.undo();
+        }
+        if glyph(ui, "↷", "重做（Ctrl+Y）", app.editor.can_redo()) {
+            app.editor.redo();
+        }
+        ui.add_space(8.0);
         let transport = &mut app.editor.transport;
         if ui
             .add(button(
@@ -130,6 +138,28 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Color32::WHITE,
     );
 }
+/// 播放条上的字形按钮（撤回 / 重做用），样式跟随 tool rail 的图标按钮。
+fn glyph(ui: &mut Ui, text: &str, tooltip: &str, enabled: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+    let response = response.on_hover_text(tooltip);
+    if enabled && response.hovered() {
+        ui.painter().rect_filled(rect, 3, BUTTON_HOVER);
+    }
+    let color = if enabled {
+        Color32::from_rgb(200, 198, 208)
+    } else {
+        Color32::from_rgb(96, 94, 102)
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(20.0, FontFamily::Proportional),
+        color,
+    );
+    enabled && response.clicked()
+}
+
 fn display(ui: &mut Ui, text: &str, width: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
     ui.painter().rect_filled(rect, 3, PANEL);

@@ -26,11 +26,13 @@ pub(super) fn lyric(app: &mut App, ui: &mut Ui, rect: Rect, reference: &GroupRef
     let clip = crate::ui::group_geometry::clip_rect(reference, rect, &app.view.piano);
     r.max.x = r.max.x.max(r.min.x + 130.0).min(clip.right());
     let mut edit_ui = child(ui, r, ("lyric", edit.id));
+    let size = super::scene::lyric_size(r, &edit.text);
     let response = edit_ui.add_sized(
         r.size(),
         TextEdit::singleline(&mut edit.text)
             .id(Id::new(("lyric-input", edit.id)))
             .margin(vec2(4.0, 1.0))
+            .font(FontId::proportional(size))
             .vertical_align(Align::Center),
     );
     if edit.focus {

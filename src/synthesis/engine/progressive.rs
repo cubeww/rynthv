@@ -79,12 +79,12 @@ impl PreparedRender {
             audio,
             visuals,
             timings,
-            state: OwnerSynthesis {
+            state: Some(OwnerSynthesis {
                 prepared: self.acoustic.prepared,
                 duration: self.acoustic.duration,
                 pitch: self.acoustic.pitch,
                 components,
-            },
+            }),
         })
     }
 }

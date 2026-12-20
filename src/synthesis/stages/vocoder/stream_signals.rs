@@ -50,18 +50,25 @@ impl SignalStream {
                 component,
             )
         };
+        let mut gain = GainFilter::prepare(stage.tree, stage.modules.coefficients, hop, period)?;
+        let mut postfilter = Postfilter::prepare(
+            stage.tree,
+            &stage.modules,
+            hop,
+            stage.config.gate_postfilter_noise,
+        )?;
+        if let Some(seeds) = stage.editor_seed_source() {
+            gain.set_native_amplitude_limit();
+            postfilter.set_streamed_frame_noise();
+            postfilter.append_frame_noise_seeds(seeds)?;
+        }
         Ok(Self {
             source: Excitation::new(hop, period, stage.config.excitation_log_gain.exp())?,
-            gain: GainFilter::prepare(stage.tree, stage.modules.coefficients, hop, period)?,
+            gain,
             harmonic_filter: make_filter(stage.modules.harmonic_filter, Component::Primary)?,
             modulated_filter: make_filter(stage.modules.third_filter, Component::Primary)?,
             noise_filter: make_filter(stage.modules.noise_filter, Component::Secondary)?,
-            postfilter: Postfilter::prepare(
-                stage.tree,
-                &stage.modules,
-                hop,
-                stage.config.gate_postfilter_noise,
-            )?,
+            postfilter,
             hop,
             trailing_scalar: stage.config.trailing_scalar,
             spectra: std::array::from_fn(|_| FrameQueue::new(512)),

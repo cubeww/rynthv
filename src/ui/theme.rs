@@ -47,12 +47,16 @@ pub fn install(ctx: &Context) {
     style.spacing.item_spacing = vec2(6.0, 6.0);
     style.spacing.button_padding = vec2(7.0, 4.0);
     style.spacing.interact_size.y = 24.0;
+    // 手机上 12 号中文字在深色底上偏小偏虚，整体提到 13 号。
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(12.0));
+        .insert(TextStyle::Body, FontId::proportional(13.0));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(12.0));
+        .insert(TextStyle::Button, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(11.5));
     ctx.set_theme(Theme::Dark);
     ctx.set_style_of(Theme::Dark, style);
 }

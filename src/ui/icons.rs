@@ -20,6 +20,7 @@ pub enum Icon {
     Notes,
     Dictionary,
     Render,
+    Effects,
     Script,
     Cloud,
     Settings,
@@ -38,6 +39,9 @@ pub enum Icon {
     Swap,
     Phonemes,
     Brand,
+    ZoomIn,
+    ZoomOut,
+    ZoomRows,
 }
 impl Icon {
     pub fn image(self) -> Image<'static> {
@@ -61,6 +65,7 @@ impl Icon {
             Self::Notes => Image::new(include_image!("../../assets/icons/notes.svg")),
             Self::Dictionary => Image::new(include_image!("../../assets/icons/dictionary.svg")),
             Self::Render => Image::new(include_image!("../../assets/icons/render.svg")),
+            Self::Effects => Image::new(include_image!("../../assets/icons/effects.svg")),
             Self::Script => Image::new(include_image!("../../assets/icons/script.svg")),
             Self::Cloud => Image::new(include_image!("../../assets/icons/cloud.svg")),
             Self::Settings => Image::new(include_image!("../../assets/icons/settings.svg")),
@@ -79,6 +84,9 @@ impl Icon {
             Self::Swap => Image::new(include_image!("../../assets/icons/swap.svg")),
             Self::Phonemes => Image::new(include_image!("../../assets/icons/phonemes.svg")),
             Self::Brand => Image::new(include_image!("../../assets/icons/brand.svg")),
+            Self::ZoomIn => Image::new(include_image!("../../assets/icons/zoom-in.svg")),
+            Self::ZoomOut => Image::new(include_image!("../../assets/icons/zoom-out.svg")),
+            Self::ZoomRows => Image::new(include_image!("../../assets/icons/zoom-rows.svg")),
         }
     }
     pub fn paint(self, ui: &Ui, rect: Rect, tint: Color32) {

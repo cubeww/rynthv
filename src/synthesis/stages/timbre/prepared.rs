@@ -32,13 +32,73 @@ impl TimbreNetwork<'_> {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("timbre.prepare_features");
         let input = self.feature_inputs(notes, phones)?;
+        let style = self.feature_style(notes.len())?;
         input.network.encode(&FeatureInputs {
             notes: &input.normalized_notes,
-            style: None,
+            style: style.as_deref(),
             phone_to_note: &input.phone_to_note,
             phone_ids: &input.phone_ids,
             language_ids: &input.language_ids,
         })
+    }
+
+    /// 声库的固定唱法条件：timbre 特征是「每个音符一条」的常量向量。
+    /// 部分二代声库（如 ROSE AI 2）的音色特征网络声明了 style 通道，
+    /// 老版本没有给这条输入，直接报「Feature note style ... differs from model」。
+    pub(super) fn feature_style(&self, notes: usize) -> Result<Option<Vec<f32>>> {
+        let width = self.feature_network.configuration().style_channels;
+        if width == 0 {
+            return Ok(None);
+        }
+        let tensor = match self.tree.tensor(self.layout.default_style) {
+            Ok(tensor) => tensor,
+            Err(_) => {
+                // 声库没有打包固定唱法节点：以前整轨报错，现在按全零唱法继续。
+                crate::diagnostics::note("音色：声库没有固定唱法节点，本次按全零唱法合成");
+                let zeros = vec![0.0_f32; notes.saturating_mul(width)];
+                return Ok(Some(zeros));
+            }
+        };
+        let vector = match tensor.vector() {
+            Some(values) => values,
+            None => {
+                let (rows, columns) = tensor
+                    .matrix_shape()
+                    .ok_or_else(|| VoiceError::new("音色的唱法条件不是向量"))?;
+                if rows == 0 || columns == 0 {
+                    return Err(VoiceError::new("音色的唱法条件维度与特征网络不一致"));
+                }
+                let _ = rows;
+                match tensor {
+                    crate::synthesis::voice::TensorStorage::FloatMatrix { values, .. } => {
+                        &values[..columns]
+                    }
+                    _ => return Err(VoiceError::new("音色的唱法条件不是浮点矩阵")),
+                }
+            }
+        };
+        // 声库自带的固定唱法向量与特征网络的 style 宽度偶尔差几列（不同版本的声库
+        // 打包方式不一样）。以前这里直接报错让整个声库用不了，现在按缺列补零、
+        // 多列截断处理，并记一行日志。
+        let mut fixed = vec![0.0_f32; width];
+        let shared = vector.len().min(width);
+        fixed[..shared].copy_from_slice(&vector[..shared]);
+        if vector.len() != width {
+            crate::diagnostics::note(&format!(
+                "音色：声库固定唱法向量 {} 列，特征网络要 {width} 列，已{}",
+                vector.len(),
+                if vector.len() < width {
+                    "补零"
+                } else {
+                    "截断"
+                }
+            ));
+        }
+        let mut output = Vec::with_capacity(notes.saturating_mul(width));
+        for _ in 0..notes {
+            output.extend_from_slice(&fixed);
+        }
+        Ok(Some(output))
     }
 
     /// Rebuild the scalar conditions and validate the current note/phone timing.

@@ -12,7 +12,10 @@ use crate::synthesis::{
 /// Work rows remain None, so changed phone/parts counts need no index identity.
 pub(super) struct Mapping {
     pub note_rows: Vec<Option<usize>>,
+    /// 新乐句每个记录（音符/休止）的帧边界。
     pub record_frames: Vec<usize>,
+    /// 基线乐句每个记录的帧边界；用于把未改动区域的音频与音高搬到新时间线。
+    pub old_record_frames: Vec<usize>,
 }
 
 pub(super) fn validate(
@@ -43,12 +46,17 @@ pub(super) fn validate(
     }
     let record_frames = boundaries(&current.notes)?;
     let old_frames = boundaries(&base.notes)?;
-    if record_frames[work.start] != old_frames[previous.start]
-        || record_frames[work.end] != old_frames[previous.end]
-        || record_frames.last() != old_frames.last()
-    {
+    let work_start = record_frames[work.start];
+    let work_end = record_frames[work.end];
+    let old_work_start = old_frames[previous.start];
+    let old_work_end = old_frames[previous.end];
+    // 改动区之前逐帧一致；改动区之后只允许整体平移（时值变化造成的位移）。
+    let new_tail = record_frames.last().copied().unwrap_or(0) - work_end;
+    let old_tail = old_frames.last().copied().unwrap_or(0) - old_work_end;
+    if work_start != old_work_start || new_tail != old_tail || old_work_end < old_work_start {
         return Err(error());
     }
+    let shift = work_end as i64 - old_work_end as i64;
     let mut note_rows = vec![None; current.notes.len()];
     for (index, mapped) in note_rows.iter_mut().enumerate() {
         let old_index = if index < work.start {
@@ -58,8 +66,15 @@ pub(super) fn validate(
         } else {
             continue;
         };
-        if record_frames[index] != old_frames[old_index]
-            || record_frames[index + 1] != old_frames[old_index + 1]
+        let expected = |frame: usize| -> i64 {
+            if index < work.start {
+                frame as i64
+            } else {
+                frame as i64 + shift
+            }
+        };
+        if expected(record_frames[index]) != old_frames[old_index] as i64
+            || expected(record_frames[index + 1]) != old_frames[old_index + 1] as i64
             || current.source_note_ids[index] != base.source_note_ids[old_index]
             || current.retake_seeds[index] != base.retake_seeds[old_index]
             || !same_note(&current.notes[index], &base.notes[old_index])
@@ -72,6 +87,7 @@ pub(super) fn validate(
     Ok(Mapping {
         note_rows,
         record_frames,
+        old_record_frames: old_frames,
     })
 }
 

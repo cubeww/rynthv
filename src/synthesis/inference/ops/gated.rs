@@ -9,10 +9,7 @@ mod parallel;
 
 use crate::synthesis::{
     execution::{self, Cancellation},
-    inference::{
-        activation::ActivationOperator,
-        matrix::{MatrixError, check_length},
-    },
+    inference::matrix::{MatrixError, check_length},
 };
 
 pub const GATED_TYPE_ID: [u8; 16] = [
@@ -129,16 +126,10 @@ fn activate_frames(
             projected
         };
         let (signal, gate_input) = projected.split_at(channels);
-        #[cfg(target_arch = "x86_64")]
-        let result = ActivationOperator::Sigmoid.execute_baseline(gate_input, output);
-        #[cfg(not(target_arch = "x86_64"))]
-        let result = ActivationOperator::Sigmoid.execute_reference(gate_input, output);
-        // Both slices are exactly `channels` elements after the shape checks.
-        debug_assert!(result.is_ok());
-        for (target, &signal) in output.iter_mut().zip(signal) {
-            let gate = *target;
-            *target = signal.tanh() * gate;
-        }
+        // tanh(signal) · sigmoid(gate)：aarch64 上整行走 NEON 多项式核。
+        crate::synthesis::inference::activation::gated_tanh_sigmoid(
+            signal, gate_input, output,
+        );
     }
     check_cancelled(cancellation)
 }

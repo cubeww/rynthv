@@ -3,10 +3,14 @@
 //! Evaluate each head once. Gaussian samples and the two distribution controls
 //! are explicit inputs; this program has no diffusion-step loop.
 
-use crate::synthesis::voice::{PreparedTree, Result, VoiceError};
+use crate::synthesis::voice::{PreparedModule, PreparedTree, Result, VoiceError};
 
 const TYPE_ID: [u8; 16] = [
     0xd8, 0x4b, 0xf4, 0x4a, 0xd0, 0x47, 0xa3, 0xb2, 0x81, 0x0a, 0x61, 0xcc, 0x45, 0x1e, 0x08, 0x9b,
+];
+/// 16 子节点音色网络的采样头：多一个 PPG 均值投影。
+const SIXTEEN_TYPE_ID: [u8; 16] = [
+    0x93, 0x6a, 0x61, 0x42, 0x05, 0x6f, 0x2d, 0x72, 0x0b, 0xd3, 0x18, 0xe8, 0x65, 0x67, 0x8c, 0xa9,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +81,25 @@ impl SamplerConfig {
 
 pub(super) struct AcousticSampler {
     pub config: SamplerConfig,
-    pub(super) children: [usize; 6],
+    pub(super) children: SamplerChildren,
+    pub(super) ppg_mean: Option<usize>,
+}
+
+/// 两代采样头的子节点绑定顺序不同。
+pub(super) enum SamplerChildren {
+    Sixteen([usize; 7]),
+    Nineteen([usize; 6]),
+}
+
+impl std::ops::Index<usize> for SamplerChildren {
+    type Output = usize;
+
+    fn index(&self, index: usize) -> &usize {
+        match self {
+            Self::Sixteen(children) => &children[index],
+            Self::Nineteen(children) => &children[index],
+        }
+    }
 }
 
 impl AcousticSampler {
@@ -85,17 +107,48 @@ impl AcousticSampler {
         #[cfg(feature = "synth-profile")]
         let _profile = crate::synthesis::profiling::span("timbre.sampler.prepare");
         let source = tree.node(node)?;
-        if source.type_id != TYPE_ID {
-            return Err(VoiceError::new(
-                "The supplied node is not the two-head acoustic sampler",
-            ));
-        }
-        let children = source
-            .children
-            .as_slice()
-            .try_into()
-            .map_err(|_| VoiceError::new("Acoustic sampler requires six model children"))?;
+        let children = match source.type_id {
+            TYPE_ID => SamplerChildren::Nineteen(
+                source
+                    .children
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| VoiceError::new("19 子节点采样头需要六个子模块"))?,
+            ),
+            SIXTEEN_TYPE_ID => SamplerChildren::Sixteen(
+                source
+                    .children
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| VoiceError::new("16 子节点采样头需要七个子模块"))?,
+            ),
+            _ => {
+                return Err(VoiceError::new(
+                    "The supplied node is not a supported two-head acoustic sampler",
+                ));
+            }
+        };
         let config = SamplerConfig::parse(&tree.payload(node)?)?;
-        Ok(Self { config, children })
+        let ppg_mean = match &children {
+            SamplerChildren::Sixteen(children) => {
+                let mean = tree.node(children[0])?;
+                if mean.type_id == crate::synthesis::stages::f0::features::EMPTY_SLOT_TYPE_ID
+                    && mean.children.is_empty()
+                    && mean.payload_bytes == 0
+                {
+                    None
+                } else if matches!(mean.module, PreparedModule::Affine(_)) {
+                    Some(children[0])
+                } else {
+                    return Err(VoiceError::new("Unsupported 16-child PPG mean projection"));
+                }
+            }
+            SamplerChildren::Nineteen(_) => None,
+        };
+        Ok(Self {
+            config,
+            children,
+            ppg_mean,
+        })
     }
 }

@@ -13,6 +13,36 @@ use crate::synthesis::{
 };
 use std::time::Instant;
 
+/// 单个音高推理窗的目标帧数（5 ms 一帧，约 8 秒），超过就按音符边界切段。
+const PITCH_WINDOW_FRAMES: usize = 1_600;
+
+/// 以音符边界为切点，把整句帧序列切成不超过 `window` 帧的连续区间。
+fn pitch_windows(note_frames: &[usize], window: usize) -> Vec<std::ops::Range<usize>> {
+    let total: usize = note_frames.iter().sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut bounds = Vec::with_capacity(note_frames.len() + 1);
+    let mut cursor = 0usize;
+    bounds.push(0);
+    for frames in note_frames {
+        cursor += frames;
+        bounds.push(cursor);
+    }
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    for &bound in bounds.iter().skip(1) {
+        if bound > start && bound - start >= window && bound < total {
+            windows.push(start..bound);
+            start = bound;
+        }
+    }
+    if start < total {
+        windows.push(start..total);
+    }
+    windows
+}
+
 /// Prepare whole-phrase contextual features once, independently of the order in
 /// which the caller will request acoustic frames.
 pub fn prepare_acoustics(
@@ -46,6 +76,11 @@ pub fn prepare_acoustics(
     #[cfg(feature = "synth-profile")]
     let profile = crate::synthesis::profiling::span("stage.duration");
     let duration = match voice.family {
+        VoiceFamily::R1Std | VoiceFamily::R2Std => {
+            return Err(VoiceError::new(
+                "标准版(STD)声库使用单元合成引擎，本机未包含该引擎",
+            ));
+        }
         VoiceFamily::Sv1 => {
             if duration_identity.is_some() {
                 return Err(VoiceError::new(
@@ -95,6 +130,7 @@ pub fn prepare_acoustics(
         ));
     }
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    crate::diagnostics::note_memory("时长模型推理完成");
     #[cfg(feature = "synth-profile")]
     drop(profile);
     let phones: Vec<_> = duration
@@ -127,6 +163,11 @@ pub fn prepare_acoustics(
     #[cfg(feature = "synth-profile")]
     let profile = crate::synthesis::profiling::span("stage.pitch");
     let (mut pitch, pitch_features) = match voice.family {
+        VoiceFamily::R1Std | VoiceFamily::R2Std => {
+            return Err(VoiceError::new(
+                "标准版(STD)声库使用单元合成引擎，本机未包含该引擎",
+            ));
+        }
         VoiceFamily::Sv1 => {
             let seconds = duration
                 .durations
@@ -170,32 +211,68 @@ pub fn prepare_acoustics(
         VoiceFamily::Sv2 => {
             let stage = F0Stage::prepare(voice.model("f0")?)?;
             let features = stage.prepare_features(&phrase.notes, &phones)?;
+            crate::diagnostics::note_memory("音高特征准备完成");
             let controls = crate::synthesis::engine::pitch::sv2_controls(phrase)?;
+            let total: usize = note_frames.iter().sum();
             let expressiveness = crate::synthesis::engine::pitch::expressiveness(
                 phrase,
                 crate::synthesis::score::FRAME_SECONDS,
-                note_frames.iter().sum(),
+                total,
             )?;
             let styles = crate::synthesis::engine::voice_controls::sample_styles(
                 phrase,
                 stage.style_names(),
                 crate::model::VocalModeComponent::Pitch,
                 crate::synthesis::score::FRAME_SECONDS,
-                note_frames.iter().sum(),
+                total,
             )?;
-            let pitch = stage.predict_singing_prepared(
-                &phrase.notes,
-                &phones,
-                &features,
-                PitchInputControls {
-                    pitch_seeds: Some(&pitch_seeds),
-                    absolute_pitch: controls.as_deref(),
-                    expressiveness: expressiveness.as_deref(),
-                    style_weights: styles.as_ref(),
-                },
-                None,
-            )?;
-            (pitch, Some(features))
+            // 采样器的显存/内存随帧数线性增长，整句 4 万帧在真机上会直接吃掉
+            // 上 GB 内存被系统杀掉。按音符边界切窗，逐窗推理后拼接。
+            // 切窗边界必须落在 F0 自己编码出的音符记录边界上。时长阶段给出的
+            // 逐音符帧数（按音素分配累加）与 F0 前端的取整结果可能差一两帧，
+            // 拿前者切窗会把某条音符记录从中间截断，推理直接拒绝整个乐句。
+            let pitch_note_frames = phrase
+                .notes
+                .iter()
+                .map(crate::synthesis::stages::f0::frontend::frame_count)
+                .collect::<Result<Vec<_>>>()?;
+            let windows = pitch_windows(&pitch_note_frames, PITCH_WINDOW_FRAMES);
+            let inputs = || PitchInputControls {
+                pitch_seeds: Some(&pitch_seeds),
+                absolute_pitch: controls.as_deref(),
+                expressiveness: expressiveness.as_deref(),
+                style_weights: styles.as_ref(),
+            };
+            if windows.len() <= 1 {
+                let pitch =
+                    stage.predict_singing_prepared(&phrase.notes, &phones, &features, inputs(), None)?;
+                crate::diagnostics::note_memory("音高推理完成");
+                (pitch, Some(features))
+            } else {
+                crate::diagnostics::note(&format!(
+                    "音高分窗：共 {total} 帧，切成 {} 段",
+                    windows.len()
+                ));
+                let mut merged: Option<crate::synthesis::stages::f0::PitchResult> = None;
+                let mut values = Vec::with_capacity(total);
+                for range in windows {
+                    let part = stage.predict_singing_prepared(
+                        &phrase.notes,
+                        &phones,
+                        &features,
+                        inputs(),
+                        Some(range),
+                    )?;
+                    values.extend_from_slice(&part.pitch);
+                    if merged.is_none() {
+                        merged = Some(part);
+                    }
+                }
+                let mut pitch = merged.ok_or_else(|| VoiceError::new("音高分窗为空"))?;
+                pitch.pitch = values;
+                crate::diagnostics::note_memory("音高推理完成");
+                (pitch, Some(features))
+            }
         }
     };
     if voice.family != VoiceFamily::Sv2 {
@@ -203,6 +280,7 @@ pub fn prepare_acoustics(
     }
     crate::synthesis::engine::pitch::apply_pitch_delta(&prepared_phrase, &mut pitch, 0)?;
     let pitch_ms = started.elapsed().as_secs_f64() * 1000.0;
+    crate::diagnostics::note_memory("音高阶段收尾");
     #[cfg(feature = "synth-profile")]
     drop(profile);
 
@@ -218,6 +296,7 @@ pub fn prepare_acoustics(
         },
         None => PreparedModelFeatures::Sv1Local,
     };
+    crate::diagnostics::note_memory("音色特征准备完成");
     Ok(PreparedRenderAcoustics {
         duration,
         pitch,

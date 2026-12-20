@@ -42,8 +42,18 @@ fn decode(file: File) -> Result<Context> {
     }
     // serde diagnostics may include a source value. Never expose them because
     // this document contains model conditions, not public project metadata.
-    let context: Context =
-        serde_json::from_slice(&bytes).map_err(|_| VoiceError::new("模型上下文文件格式无效。"))?;
+    let context: Context = serde_json::from_slice(&bytes).map_err(|_| {
+        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
+        if preview.contains("\"voices\"") {
+            VoiceError::new("模型上下文文件格式无效：voices 数组里的记录字段不对（需要 voiceName、modelVersion、identity）。")
+        } else if preview.contains("\"vendor\"") && preview.contains("\"name\"") {
+            VoiceError::new("这是 SV2 声库的元数据文件（databases/meta/*.json），不是模型上下文。上下文文件形如 {\"voices\":[{\"voiceName\":\"…\",\"modelVersion\":2,\"identity\":123…}]}。")
+        } else if preview.trim_start().starts_with('[') || preview.trim_start().starts_with('"') {
+            VoiceError::new("模型上下文文件格式无效：需要 {\"voices\": […]} 这样的对象。")
+        } else {
+            VoiceError::new("模型上下文文件格式无效：不是 JSON，或者字段不对。")
+        }
+    })?;
     super::validate(&context)?;
     Ok(context)
 }

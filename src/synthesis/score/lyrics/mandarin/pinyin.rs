@@ -1,5 +1,5 @@
 use crate::synthesis::voice::{Result, VoiceError};
-use std::{collections::HashMap, fs, path::Path};
+use std::collections::HashMap;
 
 #[derive(Debug)]
 pub(super) struct Pinyin {
@@ -8,10 +8,10 @@ pub(super) struct Pinyin {
 }
 
 impl Pinyin {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn from_text(source: &str, label: &str) -> Result<Self> {
         let mut entries = HashMap::new();
         let mut max_key_bytes = 0;
-        for (index, line) in fs::read_to_string(path)?.lines().enumerate() {
+        for (index, line) in source.lines().enumerate() {
             let line = line.trim().trim_start_matches('\u{feff}');
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -21,8 +21,7 @@ impl Pinyin {
             let phones: Vec<String> = fields.map(str::to_owned).collect();
             if phones.is_empty() {
                 return Err(VoiceError::new(format!(
-                    "{}:{}: Mandarin syllable has no phonemes",
-                    path.display(),
+                    "{label}:{}: Mandarin syllable has no phonemes",
                     index + 1
                 )));
             }
@@ -42,6 +41,15 @@ impl Pinyin {
             entries,
             max_key_bytes,
         })
+    }
+
+    /// 按音素映射重写（系统音素转 XSAMPA 等）。
+    pub fn remap(&mut self, mut map: impl FnMut(&str) -> String) {
+        for phones in self.entries.values_mut() {
+            for phone in phones.iter_mut() {
+                *phone = map(phone);
+            }
+        }
     }
 
     pub fn syllable(&self, text: &str) -> Result<Vec<String>> {

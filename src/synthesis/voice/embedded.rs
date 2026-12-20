@@ -48,6 +48,15 @@ pub(crate) fn root_type(bytes: &[u8]) -> Result<[u8; 16]> {
 /// Convert inline preorder records into the shared, checked postorder arena.
 /// Source tensors remain in memory and are never included in diagnostics.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Record>> {
+    parse_with(bytes, false)
+}
+
+/// Flat 模型一个文件里可能串着多棵树：只取第一棵，后面的跳过。
+pub(crate) fn parse_flat(bytes: &[u8]) -> Result<Vec<Record>> {
+    parse_with(bytes, true)
+}
+
+fn parse_with(bytes: &[u8], allow_trailing: bool) -> Result<Vec<Record>> {
     if u32_at(bytes, 0)? != 0x7fca00ff {
         return Err(VoiceError::new("Embedded DNNI signature is invalid"));
     }
@@ -58,12 +67,31 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Record>> {
         )));
     }
     let mut offset = 8;
-    let mut frames = vec![open(bytes, &mut offset, version)?];
+    let records = consume(bytes, &mut offset, version)?;
+    if allow_trailing {
+        while offset < bytes.len() && bytes[offset..].iter().any(|byte| *byte != 0) {
+            consume(bytes, &mut offset, version)?;
+        }
+    }
+    if offset != bytes.len() {
+        let padding = &bytes[offset.min(bytes.len())..];
+        if !padding.iter().all(|&byte| byte == 0) {
+            return Err(VoiceError::new(
+                "Embedded DNNI tree does not exactly consume its resource",
+            ));
+        }
+        return Ok(records);
+    }
+    Ok(records)
+}
+
+fn consume(bytes: &[u8], offset: &mut usize, version: u32) -> Result<Vec<Record>> {
+    let mut frames = vec![open(bytes, offset, version)?];
     let mut records = Vec::new();
     while let Some(frame) = frames.last_mut() {
         if frame.remaining != 0 {
             frame.remaining -= 1;
-            frames.push(open(bytes, &mut offset, version)?);
+            frames.push(open(bytes, offset, version)?);
             continue;
         }
         let index = records.len();
@@ -72,11 +100,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Record>> {
         if let Some(parent) = frames.last_mut() {
             parent.record.children.push(index);
         }
-    }
-    if offset != bytes.len() {
-        return Err(VoiceError::new(
-            "Embedded DNNI tree does not exactly consume its resource",
-        ));
     }
     Ok(records)
 }

@@ -95,19 +95,10 @@ impl UnaryOperator {
                 } else {
                     activation::ActivationOperator::Silu
                 };
-                #[cfg(target_arch = "x86_64")]
-                {
-                    return op.execute_baseline(input, output);
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    return op.execute_reference(input, output);
-                }
+                return op.execute_baseline(input, output);
             }
             Self::Tanh => {
-                for (&value, target) in input.iter().zip(output.iter_mut()) {
-                    *target = value.tanh();
-                }
+                activation::tanh_into(input, output);
             }
             Self::Relu => {
                 for (&value, target) in input.iter().zip(output.iter_mut()) {

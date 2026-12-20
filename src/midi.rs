@@ -38,6 +38,8 @@ pub struct MidiNote {
     pub duration: i64,
     pub pitch: i32,
     pub lyrics: Option<String>,
+    /// 外部格式带来的音高线：(相对音符起点的 blick, 绝对 MIDI 音高)。
+    pub pitch_curve: Option<Vec<(i64, f64)>>,
 }
 
 pub fn load(path: &Path) -> Result<MidiFile, String> {

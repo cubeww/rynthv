@@ -8,6 +8,7 @@ pub struct PreparedVoice {
     files: Vec<PreparedFile>,
     pub family: VoiceFamily,
     pub f0_enhancement: Option<f32>,
+    pub compatible: bool,
     pub style_names: Vec<String>,
     summary: OnceLock<PreparationSummary>,
 }
@@ -48,12 +49,14 @@ impl PreparedVoice {
         files: Vec<PreparedFile>,
         family: VoiceFamily,
         f0_enhancement: Option<f32>,
+        compatible: bool,
         style_names: Vec<String>,
     ) -> Self {
         let model = Self {
             files,
             family,
             f0_enhancement,
+            compatible,
             style_names,
             summary: OnceLock::new(),
         };
@@ -95,6 +98,11 @@ impl PreparedVoice {
         };
         let duration = self.model("duration")?;
         match self.family {
+            VoiceFamily::R1Std | VoiceFamily::R2Std => {
+                return Err(VoiceError::new(
+                    "标准版(STD)声库使用单元合成引擎，本机未包含该引擎",
+                ));
+            }
             VoiceFamily::Sv1 => {
                 crate::synthesis::stages::sv1_duration::Sv1DurationStage::prepare(duration)?;
                 let enhancement = self.f0_enhancement.ok_or_else(|| {

@@ -5,8 +5,9 @@ use rayon::prelude::*;
 
 use crate::synthesis::inference::{convolution::ConvolutionError, parallel::pool};
 
-const MIN_PARALLEL_MACS: usize = 2 * 1024 * 1024;
-const MIN_TASK_MACS: usize = 256 * 1024;
+// 与 affine 同步：中等规模的层（约 1M MAC 上下）也值得分给 4 个核。
+const MIN_PARALLEL_MACS: usize = 768 * 1024;
+const MIN_TASK_MACS: usize = 96 * 1024;
 
 pub(super) fn for_frames(
     output: &mut [f32],

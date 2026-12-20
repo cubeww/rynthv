@@ -6,15 +6,17 @@ use crate::synthesis::{
     rendered::{RenderVisuals, RenderedPhonemeTrack, Waveform},
     score::PreparedPhrase,
     stages::vocoder::VocoderStage,
-    voice::{PreparedVoice, Result},
+    voice::{PreparedVoice, Result, VoiceFamily},
 };
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct RenderResult {
     pub audio: RenderedAudio,
     pub visuals: RenderVisuals,
     pub timings: StageTimings,
-    pub state: OwnerSynthesis,
+    /// 标准版整句合成没有神经阶段上下文，故为 `None`。
+    pub state: Option<OwnerSynthesis>,
 }
 
 /// Render a complete owner context, then restrict publication to its visible
@@ -31,6 +33,23 @@ pub fn synthesize(
     #[cfg(feature = "synth-profile")]
     let profile = crate::synthesis::profiling::span("stage.vocoder");
     let mut vocoder = VocoderStage::prepare(voice.model("vocoder")?)?;
+    if voice.family == VoiceFamily::Sv2 {
+        // AI 2 的声码器要按原版程序跑：谐波幅度封顶 0 dB，噪声逐帧换种子。
+        // 缺这两样时声音会明显发劈、发毛。
+        let seeds = crate::synthesis::stages::vocoder::noise_seeds::for_phrase(
+            &acoustic.prepared.phrase,
+            0,
+            acoustic.timbre.acoustics.frames,
+        );
+        // 后置滤波有内部延迟，多给几十个种子兜住尾帧。
+        let mut seeds = seeds;
+        let mut tail = seeds.last().copied().unwrap_or(1);
+        for _ in 0..64 {
+            tail = tail.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x8765_4321);
+            seeds.push(tail);
+        }
+        vocoder.set_sv2_program(seeds.into());
+    }
     let voice_controls = phrase
         .voice_controls
         .as_ref()
@@ -57,7 +76,8 @@ pub fn synthesize(
     let profile = crate::synthesis::profiling::span("stage.pcm_publication");
     let origin = phrase.start_seconds
         + acoustic.timbre.first_frame as f64 * crate::synthesis::score::FRAME_SECONDS;
-    let components = PcmComponents::new(origin, output)?;
+    let components =
+        PcmComponents::with_gates(origin, output, Arc::from(phrase.voiced_spans()))?;
     let audio = components.publish(phrase.visible_begin_seconds, phrase.visible_end_seconds)?;
     #[cfg(feature = "synth-profile")]
     drop(profile);
@@ -75,11 +95,11 @@ pub fn synthesize(
         audio,
         visuals,
         timings,
-        state: OwnerSynthesis {
+        state: Some(OwnerSynthesis {
             prepared: acoustic.prepared,
             duration: acoustic.duration,
             pitch: acoustic.pitch,
             components,
-        },
+        }),
     })
 }

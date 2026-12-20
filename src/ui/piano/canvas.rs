@@ -12,6 +12,37 @@ use crate::{
 use eframe::egui::*;
 use std::collections::BTreeSet;
 
+/// 钢琴窗音高行高的上下限，和 ViewState 校验保持一致。
+pub(super) const MIN_PITCH: f32 = 12.0;
+pub(super) const MAX_PITCH: f32 = 127.0;
+pub(super) const MIN_ROW: f32 = 8.0;
+pub(super) const MAX_ROW: f32 = 120.0;
+
+/// 以中心为锚点缩放音高行高，锚点对着的那个音高不动。
+pub(super) fn zoom_pitch_rows(
+    view: &mut crate::ui::state::ViewState,
+    canvas: Rect,
+    anchor_y: f32,
+    factor: f32,
+) {
+    if !factor.is_finite() || factor <= 0.0 {
+        return;
+    }
+    let pitch = view.top_pitch - (anchor_y - canvas.top()) / view.row_height;
+    view.row_height = (view.row_height * factor).clamp(MIN_ROW, MAX_ROW);
+    view.top_pitch =
+        (pitch + (anchor_y - canvas.top()) / view.row_height).clamp(MIN_PITCH, MAX_PITCH);
+}
+
+pub(super) fn zoom_time(
+    view: &mut crate::ui::state::Viewport,
+    canvas: Rect,
+    anchor_x: f32,
+    factor: f32,
+) {
+    crate::ui::timeline::zoom(view, canvas, anchor_x, factor);
+}
+
 pub fn note_rect(note: &Note, offset: i64, pitch_offset: i32, rect: Rect, app: &App) -> Rect {
     let x = x_at(rect, &app.view.piano, beats(note.onset + offset));
     let y = rect.top()
@@ -43,6 +74,50 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if canvas.height() < 8.0 {
         return;
     }
+    // 编排区点了标尺：钢琴窗直接跳到指针所在小节。
+    if let Some(bar_start) = app.piano_focus.take() {
+        app.view.piano.start = (beats(bar_start) - 0.2).max(0.0);
+    }
+    // 工具条上按了缩放就这一帧按画布中心执行（手机单手也能用）。
+    let request = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<(f32, f32)>(Id::new("piano-zoom-request")));
+    if let Some((time, rows)) = request {
+        if (time - 1.0).abs() > 1e-3 {
+            zoom_time(&mut app.view.piano, canvas, canvas.center().x, time);
+        }
+        if (rows - 1.0).abs() > 1e-3 {
+            zoom_pitch_rows(&mut app.view, canvas, canvas.center().y, rows);
+        }
+    }
+    // 双指捏合：横捏缩放时间轴、竖捏缩放音高行高、斜捏两样一起；
+    // 两指一起移动就是平移，和图片缩放的手感一致。
+    if let Some(touch) = ui.input(|input| input.multi_touch())
+        && touch.num_touches >= 2
+        && canvas.contains(touch.center_pos)
+    {
+        // 第二根手指落下时，第一个指头可能已经在拖音符了，先撤销那次编辑。
+        if app.gesture.is_some() || app.group_gesture.is_some() {
+            app.editor.cancel();
+        }
+        app.gesture = None;
+        app.group_gesture = None;
+        let zoom = touch.zoom_delta_2d;
+        if (zoom.x - 1.0).abs() > 1e-3 {
+            zoom_time(&mut app.view.piano, canvas, touch.center_pos.x, zoom.x);
+        }
+        if (zoom.y - 1.0).abs() > 1e-3 {
+            zoom_pitch_rows(&mut app.view, canvas, touch.center_pos.y, zoom.y);
+        }
+        if touch.translation_delta != Vec2::ZERO {
+            app.view.piano.start = (app.view.piano.start
+                - touch.translation_delta.x as f64 / f64::from(app.view.piano.beat_width))
+            .max(0.0);
+            app.view.top_pitch = (app.view.top_pitch
+                + touch.translation_delta.y / app.view.row_height)
+                .clamp(MIN_PITCH, MAX_PITCH);
+        }
+    }
     let pan = app.view_pan.drag(
         ui,
         crate::ui::view_pan::Target::Piano,
@@ -62,18 +137,34 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         scroll(ui, &response, canvas, &mut app.view.piano)
     };
     app.view.top_pitch = (app.view.top_pitch + vertical / app.view.row_height).clamp(12.0, 127.0);
-    follow_playhead(
-        ui,
-        Rect::from_min_max(ruler.min, canvas.max),
-        &mut app.view.piano,
-        app.editor.transport.position,
-        app.editor.transport.playing
-            && app.gesture.is_none()
-            && app.group_gesture.is_none()
-            && app.audio_drag.is_none()
-            && !phoneme_dragging
-            && !app.view_pan.is_active(),
-    );
+    let following = app.editor.transport.playing
+        && app.gesture.is_none()
+        && app.group_gesture.is_none()
+        && app.audio_drag.is_none()
+        && !phoneme_dragging
+        && !app.view_pan.is_active();
+    let mut shown_position = app.editor.transport.position;
+    if app.preferences.center_playhead {
+        // 播放时把当前唱到的音符钉在屏幕水平中间，播放头用同一份平滑位置，
+        // 否则谱面在动、播放头在跳格子，反而更晃。
+        if let Some(smoothed) = follow_playhead_center(
+            ui,
+            Rect::from_min_max(ruler.min, canvas.max),
+            &mut app.view.piano,
+            app.editor.transport.position,
+            following,
+        ) {
+            shown_position = smoothed;
+        }
+    } else {
+        follow_playhead(
+            ui,
+            Rect::from_min_max(ruler.min, canvas.max),
+            &mut app.view.piano,
+            app.editor.transport.position,
+            following,
+        );
+    }
     super::background::draw(app, ui, canvas);
     super::keyboard::show(app, ui, all, canvas);
     super::scale_guide::draw_tonic_lines(app, ui, canvas);
@@ -144,7 +235,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Rect::from_min_max(ruler.min, canvas.max),
         ruler.bottom(),
         &app.view.piano,
-        app.editor.transport.position,
+        shown_position,
     );
     if !app.piano_tool.is_pitch()
         && let Some(reference) = app.editor.active_ref().cloned()
@@ -175,6 +266,19 @@ fn interaction(
     canvas: Rect,
     groups: &[scene::SceneGroup],
 ) {
+    if app.piano_tool.is_pan() {
+        response.clone().on_hover_cursor(CursorIcon::Grab);
+        if response.drag_started_by(PointerButton::Primary) {
+            start_gesture(app, ui, canvas, groups);
+        }
+        if response.dragged_by(PointerButton::Primary) {
+            update_gesture(app, ui, canvas);
+        }
+        if response.drag_stopped_by(PointerButton::Primary) {
+            app.gesture = None;
+        }
+        return;
+    }
     let hit = response
         .interact_pointer_pos()
         .and_then(|p| scene::hit_note(app, groups, canvas, p));
@@ -182,7 +286,8 @@ fn interaction(
         && let Some((r, n)) = scene::hit_note(app, groups, canvas, p)
     {
         let rect = note_rect(&n, r.blick_offset, r.pitch_offset, canvas, app);
-        if (p.x - rect.left()).abs() < 6.0 || (p.x - rect.right()).abs() < 6.0 {
+        let edge = super::resize_edge(rect.width());
+        if (p.x - rect.left()).abs() < edge || (p.x - rect.right()).abs() < edge {
             response
                 .clone()
                 .on_hover_cursor(CursorIcon::ResizeHorizontal);
@@ -195,6 +300,8 @@ fn interaction(
         if let Some((reference, note)) = hit {
             app.editor.select_reference(app.editor.track, reference.id);
             app.editor.selected = BTreeSet::from([note.id]);
+            // 手机端不再用双击填词：歌词统一走长按菜单的「填入歌词…」（系统键盘）。
+            #[cfg(not(target_os = "android"))]
             app.edit_lyric();
         } else {
             app.editor.begin("创建音符");
@@ -241,55 +348,7 @@ fn interaction(
             app.editor.selected = BTreeSet::from([note.id]);
         }
     }
-    response.context_menu(|ui| {
-        let selected = !app.editor.selected.is_empty();
-        if ui
-            .add_enabled(selected, Button::new("填入歌词…").shortcut_text("Ctrl+L"))
-            .clicked()
-        {
-            crate::ui::fill_lyrics::open(app);
-            ui.close();
-        }
-        if ui.add_enabled(selected, Button::new("静音音符")).clicked() {
-            app.editor.mute_selected();
-            ui.close();
-        }
-        ui.separator();
-        crate::ui::retakes::commands(app, ui);
-        ui.separator();
-        if ui
-            .add_enabled(selected, Button::new("复制").shortcut_text("Ctrl+C"))
-            .clicked()
-        {
-            crate::ui::chrome::edit::copy(app, ui.ctx());
-            ui.close();
-        }
-        if ui
-            .add_enabled(selected, Button::new("剪切").shortcut_text("Ctrl+X"))
-            .clicked()
-        {
-            crate::ui::chrome::edit::cut(app, ui.ctx());
-            ui.close();
-        }
-        if ui
-            .add_enabled(
-                crate::ui::chrome::edit::can_paste(app),
-                Button::new("粘贴").shortcut_text("Ctrl+V"),
-            )
-            .on_hover_text("在播放游标处粘贴音符")
-            .clicked()
-        {
-            crate::ui::chrome::edit::paste(app, ui.ctx());
-            ui.close();
-        }
-        if ui
-            .add_enabled(selected, Button::new("删除所选音符"))
-            .clicked()
-        {
-            app.editor.delete_selected();
-            ui.close();
-        }
-    });
+    response.context_menu(|ui| note_menu(app, ui));
     if response.drag_started_by(PointerButton::Primary) {
         start_gesture(app, ui, canvas, groups);
     }
@@ -299,5 +358,56 @@ fn interaction(
     if response.drag_stopped_by(PointerButton::Primary) {
         app.editor.finish();
         app.gesture = None;
+    }
+}
+
+/// 音符右键菜单的全部条目：桌面右键与手机长按共用同一份。
+pub(crate) fn note_menu(app: &mut App, ui: &mut Ui) {
+    let selected = !app.editor.selected.is_empty();
+    if ui
+        .add_enabled(selected, Button::new("填入歌词…").shortcut_text("Ctrl+L"))
+        .clicked()
+    {
+        crate::ui::fill_lyrics::open(app);
+        ui.close();
+    }
+    if ui.add_enabled(selected, Button::new("静音音符")).clicked() {
+        app.editor.mute_selected();
+        ui.close();
+    }
+    ui.separator();
+    crate::ui::retakes::commands(app, ui);
+    ui.separator();
+    if ui
+        .add_enabled(selected, Button::new("复制").shortcut_text("Ctrl+C"))
+        .clicked()
+    {
+        crate::ui::chrome::edit::copy(app, ui.ctx());
+        ui.close();
+    }
+    if ui
+        .add_enabled(selected, Button::new("剪切").shortcut_text("Ctrl+X"))
+        .clicked()
+    {
+        crate::ui::chrome::edit::cut(app, ui.ctx());
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            crate::ui::chrome::edit::can_paste(app),
+            Button::new("粘贴").shortcut_text("Ctrl+V"),
+        )
+        .on_hover_text("在播放游标处粘贴音符")
+        .clicked()
+    {
+        crate::ui::chrome::edit::paste(app, ui.ctx());
+        ui.close();
+    }
+    if ui
+        .add_enabled(selected, Button::new("删除所选音符"))
+        .clicked()
+    {
+        app.editor.delete_selected();
+        ui.close();
     }
 }

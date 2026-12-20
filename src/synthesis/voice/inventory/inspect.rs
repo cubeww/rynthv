@@ -13,7 +13,7 @@ use crate::synthesis::voice::{
     u32_at,
 };
 
-pub(super) fn file(path: &Path, archive: &Archive) -> Result<(VoiceFile, Vec<LoadedTree>)> {
+pub(crate) fn file(path: &Path, archive: &Archive) -> Result<(VoiceFile, Vec<LoadedTree>)> {
     let mut tensors = BTreeMap::<_, TensorSummary>::new();
     let mut graphs = Vec::new();
     let mut trees = Vec::new();

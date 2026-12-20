@@ -1,5 +1,6 @@
 mod controls;
 mod dictionary;
+mod effects;
 mod note;
 mod render;
 pub(crate) use note::end_performance_frame;
@@ -57,10 +58,14 @@ pub fn show(app: &mut App, ui: &mut Ui, column: Column) {
                 });
                 return;
             }
+            if !matches!(column, Column::Effects) {
+                effects::settle(app, ui.ctx());
+            }
             match column {
                 Column::Note => note::show(app, ui),
                 Column::Voice => super::voice_library::show(app, ui),
                 Column::Render => render::show(app, ui),
+                Column::Effects => effects::show(app, ui),
                 Column::Dictionary => dictionary::show(app, ui, rect.height() - header.height()),
                 Column::Script => controls::padded(ui, |ui| {
                     ui.weak("脚本运行环境尚未接入");

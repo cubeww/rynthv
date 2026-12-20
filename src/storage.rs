@@ -8,8 +8,34 @@ pub fn load(path: &Path) -> Result<Project, String> {
         return Err("工程超过 64 MiB 读取上限".into());
     }
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let mut project: Project =
-        serde_json::from_slice(&bytes).map_err(|e| format!("SVP 解析失败：{e}"))?;
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&bytes);
+    let mut project = parse(bytes)?;
+    #[cfg(target_os = "android")]
+    crate::android_entry::log(format!(
+        "SVP 已解析：version {}，{} 条音轨",
+        project.version,
+        project.tracks.len()
+    ));
+    // 真实工程里偶尔有零时长或越界音高的音符，直接丢音符比整份打不开好。
+    let mut dropped = 0usize;
+    for group in project
+        .library
+        .iter_mut()
+        .chain(project.tracks.iter_mut().map(|track| &mut track.main_group))
+    {
+        let before = group.notes.len();
+        group.notes.retain(|note| {
+            note.onset >= 0
+                && note.duration > 0
+                && (0..=127).contains(&note.pitch)
+                && note.onset.checked_add(note.duration).is_some()
+        });
+        dropped += before - group.notes.len();
+    }
+    if dropped > 0 {
+        #[cfg(target_os = "android")]
+        crate::android_entry::log(format!("SVP：丢弃 {dropped} 个无效音符"));
+    }
     validate(&project)?;
     let base = std::path::absolute(path).map_err(|e| e.to_string())?;
     for track in &mut project.tracks {
@@ -28,6 +54,68 @@ pub fn load(path: &Path) -> Result<Project, String> {
         group.notes.sort_by_key(|n| n.onset);
     }
     Ok(project)
+}
+
+/// 真实 Synthesizer V 工程里有些字段是可省略的（例如 `startTimeSeconds`），
+/// 直接反序列化会整份失败。这里先用"字段最全"的模板补齐缺失键，再解析。
+fn parse(bytes: &[u8]) -> Result<Project, String> {
+    match serde_json::from_slice::<Project>(bytes) {
+        Ok(project) => Ok(project),
+        Err(strict) => {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|e| format!("SVP 解析失败：{e}"))?;
+            fill_missing(&mut value, &template());
+            serde_json::from_value::<Project>(value)
+                .map_err(|e| format!("SVP 解析失败：{e}（原本：{strict}）"))
+        }
+    }
+}
+
+/// 模板：一个带音符、音高控制、参数点和音轨实例的工程，字段最齐全。
+fn template() -> serde_json::Value {
+    let mut project = Project::default();
+    let mut group = Group::new("main");
+    group.notes.push(Note::new(0, crate::model::QUARTER, 60));
+    group.parameters.insert(
+        "pitchDelta".into(),
+        Automation {
+            mode: "cubic".into(),
+            points: vec![(0, 0.0)],
+            extra: Default::default(),
+        },
+    );
+    let reference = GroupRef::new(&group, 0);
+    project.library = vec![group.clone()];
+    if let Some(track) = project.tracks.first_mut() {
+        track.groups = vec![reference.clone()];
+        track.main_ref = reference;
+        track.main_group = group;
+    }
+    serde_json::to_value(&project).unwrap_or(serde_json::Value::Null)
+}
+
+/// 只补"文件里缺的键"，已有值一律保留；数组按模板的第一个元素补齐每个成员。
+fn fill_missing(node: &mut serde_json::Value, proto: &serde_json::Value) {
+    match (node, proto) {
+        (serde_json::Value::Object(map), serde_json::Value::Object(pattern)) => {
+            for (key, value) in pattern {
+                match map.get_mut(key) {
+                    Some(existing) => fill_missing(existing, value),
+                    None => {
+                        map.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (serde_json::Value::Array(items), serde_json::Value::Array(pattern)) => {
+            if let Some(first) = pattern.first() {
+                for item in items.iter_mut() {
+                    fill_missing(item, first);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn save(path: &Path, project: &Project) -> Result<(), String> {
@@ -72,9 +160,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn validate(p: &Project) -> Result<(), String> {
     let bad = |s: &str| Err(format!("工程校验失败：{s}"));
-    if p.version != SVP_VERSION {
+    // 真实工程的 version 随 Synthesizer V 版本变化（105 / 196 / 200…），
+    // 只要落在 SV 的版本区间就继续，结构问题交给后面的校验。
+    if !(100..=999).contains(&p.version) {
         return bad(&format!(
-            "当前支持 SVP version {SVP_VERSION}，文件版本为 {}",
+            "无法识别的 SVP 版本 {}（本工程写入的是 {SVP_VERSION}）",
             p.version
         ));
     }
